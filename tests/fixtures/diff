@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_DIFF:-}" = 1; then
+    exit 2
+fi
+/usr/bin/diff "$@"

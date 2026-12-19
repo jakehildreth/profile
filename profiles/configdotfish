@@ -1,5 +1,5 @@
 # configdotfish
-# Version 2026.12.191217
+# Version 2026.12.191255
 # https://github.com/jakehildreth/profile/profiles/configdotfish
 
 #region Self-Update
@@ -103,6 +103,11 @@ end
 # gai — install Jake's global agent instructions, agents, skills, and hooks
 function __gai_fetch
     curl -fsSL --connect-timeout 10 --create-dirs -o $argv[2] $argv[1]
+    set -l rc $status
+    if test $rc -ne 0
+        __gai_log "error: download $argv[1] $argv[2]"
+    end
+    return $rc
 end
 
 # Fetch an instruction file and strip its YAML frontmatter.
@@ -177,9 +182,9 @@ function __gai_show_diff
         return 0
     end
     while read -l line
-        if string match -q '-*' -- $line
+        if string match -q -- '-*' $line
             printf '\\033[31m%s\\033[0m\n' $line
-        else if string match -q '+*' -- $line
+        else if string match -q -- '+*' $line
             printf '\\033[32m%s\\033[0m\n' $line
         else
             printf '%s\n' $line
@@ -212,8 +217,12 @@ function __gai_put
         set kind changed
     end
     set -l has_diff 0
+    set -l diff_failed 0
     if __gai_make_diff $src $dst $kind
         set has_diff 1
+    else
+        set diff_failed 1
+        __gai_log "error: diff $dst"
     end
     set -l backup
     if test $kind = changed
@@ -226,7 +235,11 @@ function __gai_put
     end
     if test "$__GAI_VERBOSE" = 1
         printf 'file: %s\nchange-kind: %s\n' $dst $kind
-        test $has_diff -eq 1; and __gai_show_diff $__GAI_DIFF_FILE
+        if test $has_diff -eq 1
+            __gai_show_diff $__GAI_DIFF_FILE
+        else if test $diff_failed -eq 1
+            printf 'diff unavailable\n'
+        end
     end
     if not cp $src $dst
         __gai_log "error: write $dst"
@@ -238,6 +251,7 @@ function __gai_put
     __gai_log "file: $dst" "change-kind: $kind"
     test -n "$backup"; and __gai_log "backup: $backup"
     test $has_diff -eq 1; and __gai_log_file $__GAI_DIFF_FILE
+    test $diff_failed -eq 1; and __gai_log 'diff unavailable'
     test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
     return 0
 end
@@ -285,7 +299,9 @@ function __gai_fetch_listed
     set -l filter $argv[2]
     set -l dest $argv[3]
     set -l tf (mktemp); or return 1
-    curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' -o $tf "https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"; or begin
+    set -l url "https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"
+    curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' -o $tf $url; or begin
+        __gai_log "error: download $url $tf"
         rm -f $tf
         return 1
     end
@@ -381,9 +397,15 @@ function __gai_run
     set -l stage (mktemp -d); or return 1
     set -l rc 0
     __gai_log "source-start: $argv[1]"
-    if $argv[2] $stage; and __gai_copytree $stage $HOME/.agents
+    if $argv[2] $stage
         __gai_log "source-success: $argv[1]"
-        printf '[+] %s\n' $argv[1]
+        if __gai_copytree $stage $HOME/.agents
+            printf '[+] %s\n' $argv[1]
+        else
+            __gai_log "error: destination-copy $HOME/.agents"
+            printf '[x] %s destination write failed; skipped\n' $argv[1] >&2
+            set rc 1
+        end
     else
         __gai_log "source-failure: $argv[1]"
         printf '[x] %s failed; skipped\n' $argv[1] >&2
@@ -417,16 +439,18 @@ function __gai_distribute
             end >> $body
         end
     end
-    __gai_block $HOME/AGENTS.md $body
+    __gai_block $HOME/AGENTS.md $body; or return 1
     if test -d $HOME/.claude
         set -l same 0
         if test -e $HOME/.claude/CLAUDE.md; and test (path resolve $HOME/.claude/CLAUDE.md) = (path resolve $HOME/AGENTS.md)
             set same 1
         end
-        test $same -eq 0; and __gai_block $HOME/.claude/CLAUDE.md $body
+        if test $same -eq 0
+            __gai_block $HOME/.claude/CLAUDE.md $body; or return 1
+        end
     end
     if test -d $HOME/.omp/agent
-        __gai_block $HOME/.omp/agent/AGENTS.md $body
+        __gai_block $HOME/.omp/agent/AGENTS.md $body; or return 1
     end
     rm -f $body
 
@@ -451,7 +475,10 @@ function __gai_distribute
                 echo
                 cat $inst/$n.md
             end > $f
-            __gai_put $f $HOME/.copilot/instructions/$n.instructions.md
+            __gai_put $f $HOME/.copilot/instructions/$n.instructions.md; or begin
+                rm -f $f
+                return 1
+            end
             rm -f $f
         end
     end
