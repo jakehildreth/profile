@@ -2,6 +2,49 @@ BeforeAll {
     $script:ProfilePath = Join-Path -Path $PSScriptRoot -ChildPath '../profiles/DollarSignPROFILE.ps1'
     $script:OriginalHome = $HOME
     $script:OriginalXdgStateHome = $env:XDG_STATE_HOME
+    $script:OriginalLocalAppData = $env:LOCALAPPDATA
+    $script:IsWindowsPlatform = $PSVersionTable.PSEdition -ne 'Core' -or $IsWindows
+    $script:PersonalUri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+    $script:HookUri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/hooks/no-ai-attribution.json'
+
+    function Initialize-GaiTest {
+        $script:TestHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
+        $null = New-Item -ItemType Directory -Path $script:TestHome
+        Set-Variable -Name HOME -Value $script:TestHome -Scope Global -Force
+        $script:StateHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
+        $env:XDG_STATE_HOME = $script:StateHome
+        $env:LOCALAPPDATA = $script:StateHome
+    }
+
+    function Get-GaiLogPath {
+        Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'
+    }
+
+    function Read-GaiLog {
+        [System.IO.File]::ReadAllText((Get-GaiLogPath))
+    }
+
+    function Set-PersonalFixture {
+        param($Content)
+        $script:Downloads[$script:PersonalUri] = $Content
+    }
+
+    function Set-HookFixture {
+        param($Content)
+        $script:Downloads[$script:HookUri] = $Content
+    }
+
+    function Get-DiffPayload {
+        param([string]$Text, [string]$Destination)
+        $start = $Text.IndexOf("--- $Destination`n", [System.StringComparison]::Ordinal)
+        if ($start -lt 0) { return $null }
+        $end = $Text.Length
+        foreach ($marker in "`n--- ", "`nfile destination=", "`nsource ", "`nend=", "`nSource", "`nReplaced") {
+            $candidate = $Text.IndexOf($marker, $start + 4, [System.StringComparison]::Ordinal)
+            if ($candidate -ge 0) { $end = [Math]::Min($end, $candidate + 1) }
+        }
+        $Text.Substring($start, $end - $start)
+    }
 
     Mock Set-PSReadLineKeyHandler { }
     Mock Invoke-WebRequest { throw 'Profile self-update isolated for tests.' }
@@ -11,15 +54,12 @@ BeforeAll {
 AfterAll {
     Set-Variable -Name HOME -Value $script:OriginalHome -Scope Global -Force
     $env:XDG_STATE_HOME = $script:OriginalXdgStateHome
+    $env:LOCALAPPDATA = $script:OriginalLocalAppData
 }
 
 Describe 'gai run logging' {
     BeforeEach {
-        $script:TestHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
-        $null = New-Item -ItemType Directory -Path $script:TestHome
-        Set-Variable -Name HOME -Value $script:TestHome -Scope Global -Force
-        $script:StateHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
-        $env:XDG_STATE_HOME = $script:StateHome
+        Initialize-GaiTest
         $script:Downloads = @{}
         $script:FailUri = $null
         $script:BreakLog = $false
@@ -57,23 +97,34 @@ Describe 'gai run logging' {
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
         $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
         [System.IO.File]::WriteAllText($destination, "old line`n", [System.Text.UTF8Encoding]::new($false))
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
-        $script:Downloads[$uri] = "new line`n"
+        Set-PersonalFixture -Content "new line`n"
         $outputPath = Join-Path -Path $TestDrive -ChildPath 'verbose-output.txt'
+        $script:ObservedDestination = $destination
+        $script:DiffBeforeWrite = $false
+        $script:HostOutput = ''
+        Mock Write-Host {
+            $script:HostOutput += "$Object`n"
+        }
+        Mock Copy-Item {
+            if ($script:HostOutput -match '(?m)^\+new line\r?$') { $script:DiffBeforeWrite = $true }
+            [System.IO.File]::Copy($LiteralPath, $Destination, $true)
+        }
 
         gai -Verbose *> $outputPath
 
-        $output = [System.IO.File]::ReadAllText($outputPath)
+        $script:DiffBeforeWrite | Should -BeTrue
+        $output = $script:HostOutput
         $output | Should -Match 'Run log:'
         $output | Should -Match '(?m)^--- .+personal\.md'
         $output | Should -Match '(?m)^-old line'
         $output | Should -Match '(?m)^\+new line'
         [System.IO.File]::ReadAllText($destination) | Should -Be "new line`n"
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '(?m)^-old line'
         $log | Should -Match '(?m)^\+new line'
         $log | Should -Match "backup=$([regex]::Escape($destination))\.bak\."
         $log | Should -Not -Match "\u001b\["
+        Get-DiffPayload -Text $output -Destination $destination | Should -Be (Get-DiffPayload -Text $log -Destination $destination)
     }
 
     It 'writes content and creates a continuous private run log without concise diff output' {
@@ -84,16 +135,24 @@ Describe 'gai run logging' {
         $output = [System.IO.File]::ReadAllText($outputPath)
         $output | Should -Not -Match 'Run log:'
         $output | Should -Not -Match '^--- '
-        $logPath = Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'
+        $logPath = Get-GaiLogPath
         Test-Path -LiteralPath $logPath | Should -BeTrue
-        $log = [System.IO.File]::ReadAllText($logPath)
+        $log = Read-GaiLog
         $log | Should -Match 'run start'
         $log | Should -Match 'shell=PowerShell'
         $log | Should -Match 'source start'
         $log | Should -Match 'file destination='
         $log | Should -Match 'run end'
         $log | Should -Match 'status=Succeeded'
-        if (-not $IsWindows) {
+        $start = [DateTime]::Parse([regex]::Match($log, '(?m)^start=([^\r\n]+)').Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $end = [DateTime]::Parse([regex]::Match($log, '(?m)^end=([^\r\n]+)').Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $start.Kind | Should -Be Utc
+        $end.Kind | Should -Be Utc
+        $end | Should -BeGreaterOrEqual $start
+        [regex]::Match($log, '(?m)^pid=(\d+)$').Groups[1].Value | Should -Be "$PID"
+        [regex]::Match($log, '(?m)^files-written=(\d+)$').Groups[1].Value | Should -Be '21'
+        [regex]::Match($log, '(?m)^logging-warnings=(\d+)$').Groups[1].Value | Should -Be '0'
+        if (-not $script:IsWindowsPlatform) {
             $mode = (& stat -f '%Lp' $logPath 2>$null)
             if ($LASTEXITCODE -ne 0) { $mode = (& stat -c '%a' $logPath) }
             "$mode" | Should -Be '600'
@@ -101,50 +160,105 @@ Describe 'gai run logging' {
     }
 
     It 'marks a new empty file explicitly' {
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+        $uri = $script:PersonalUri
         $script:Downloads[$uri] = ''
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '(?m)^new empty file$'
         [System.IO.File]::ReadAllBytes((Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md')).Length | Should -Be 0
     }
 
-    It 'omits invalid UTF-8 content while preserving its bytes' {
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/hooks/no-ai-attribution.json'
+    It 'omits invalid UTF-8 content while preserving its bytes and labeling the preview' {
         $bytes = [byte[]](0, 255, 1, 254, 2)
-        $script:Downloads[$uri] = $bytes
+        Set-HookFixture -Content $bytes
+        $outputPath = Join-Path -Path $TestDrive -ChildPath 'binary-preview.txt'
+
+        gai -Verbose *> $outputPath
+
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
+        [System.IO.File]::ReadAllBytes($destination) | Should -Be $bytes
+        $log = Read-GaiLog
+        $log | Should -Match '(?m)^binary content diff omitted$'
+        $output = [System.IO.File]::ReadAllText($outputPath)
+        $output | Should -Match '(?m)^change=new\r?\nbinary content diff omitted$'
+        Get-DiffPayload -Text $output -Destination $destination | Should -Be (Get-DiffPayload -Text $log -Destination $destination)
+    }
+
+    It 'treats BOM-less UTF-16 and valid UTF-8 control bytes as binary' {
+        $bytes = [byte[]](104, 0, 101, 0, 108, 0, 108, 0, 111, 0, 1)
+        Set-HookFixture -Content $bytes
 
         gai | Out-Null
 
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
         [System.IO.File]::ReadAllBytes($destination) | Should -Be $bytes
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
-        $log | Should -Match '(?m)^binary content diff omitted$'
+        Read-GaiLog | Should -Match '(?m)^change=new\r?\nbinary content diff omitted$'
     }
 
-    It 'replaces a text diff larger than 64 KiB with one omission marker' {
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
-        $script:Downloads[$uri] = 'x' * 70000
+    It 'replaces a text diff larger than 64 KiB with one labeled omission marker' {
+        Set-PersonalFixture -Content ('x' * 70000)
+        $outputPath = Join-Path -Path $TestDrive -ChildPath 'large-preview.txt'
+
+        gai -Verbose *> $outputPath
+
+        $log = Read-GaiLog
+        $log | Should -Match '(?m)^large text diff omitted$'
+        $log | Should -Not -Match 'x{1000}'
+        [System.IO.File]::ReadAllText($outputPath) | Should -Match '(?m)^change=new\r?\nlarge text diff omitted$'
+    }
+
+    It 'uses an ordinary unified diff when content becomes empty' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        [System.IO.File]::WriteAllText($destination, "old`n", [System.Text.UTF8Encoding]::new($false))
+        Set-PersonalFixture -Content ''
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
-        $log | Should -Match '(?m)^large text diff omitted$'
-        $log | Should -Not -Match 'x{1000}'
+        $log = Read-GaiLog
+        $log | Should -Match '@@ -1,1 \+0,0 @@'
+        $log | Should -Match '(?m)^-old\r?$'
+        $log | Should -Not -Match '(?m)^new empty file$'
+    }
+
+    It 'marks a missing final newline added to an otherwise identical file' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        [System.IO.File]::WriteAllText($destination, 'line', [System.Text.UTF8Encoding]::new($false))
+        Set-HookFixture -Content ([byte[]]([System.Text.UTF8Encoding]::new($false).GetBytes("line`n")))
+
+        gai | Out-Null
+
+        $log = Read-GaiLog
+        $log | Should -Match '(?m)^@@ -1,1 \+1,1 @@$'
+        $log | Should -Match '(?m)^-line\r?\n\\ No newline at end of file\r?\n\+line\r?$'
+    }
+
+    It 'marks a final newline removed from an otherwise identical file' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        [System.IO.File]::WriteAllText($destination, "line`n", [System.Text.UTF8Encoding]::new($false))
+        Set-HookFixture -Content ([byte[]]([System.Text.UTF8Encoding]::new($false).GetBytes('line')))
+
+        gai | Out-Null
+
+        $log = Read-GaiLog
+        $log | Should -Match '(?m)^@@ -1,1 \+1,1 @@$'
+        $log | Should -Match '(?m)^-line\r?\n\+line\r?\n\\ No newline at end of file\r?$'
     }
 
     It 'recognizes CRLF and marks a missing final newline' {
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
         $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
         [System.IO.File]::WriteAllText($destination, "context`r`nold", [System.Text.UTF8Encoding]::new($false))
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+        $uri = $script:PersonalUri
         $script:Downloads[$uri] = "context`r`nnew"
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '(?m)^ context\r?$'
         $log | Should -Match '(?m)^-old\r?$'
         $log | Should -Match '(?m)^\+new\r?$'
@@ -157,8 +271,12 @@ Describe 'gai run logging' {
         $firstLog = [System.IO.File]::ReadAllText($logPath)
         $firstFileRecords = [regex]::Matches($firstLog, '(?m)^file destination=').Count
 
-        gai -Verbose *> $null
+        $previewPath = Join-Path -Path $TestDrive -ChildPath 'unchanged-preview.txt'
+        gai -Verbose *> $previewPath
 
+        $preview = [System.IO.File]::ReadAllText($previewPath)
+        $preview | Should -Not -Match '(?m)^--- '
+        $preview | Should -Not -Match 'content diff omitted'
         $secondLog = [System.IO.File]::ReadAllText($logPath)
         $secondLog.StartsWith($firstLog) | Should -BeTrue
         [regex]::Matches($secondLog, '(?m)^file destination=').Count | Should -Be $firstFileRecords
@@ -169,12 +287,12 @@ Describe 'gai run logging' {
         $managedPath = Join-Path -Path $script:TestHome -ChildPath 'AGENTS.md'
         $existing = "user-owned`n<!-- BEGIN gai (managed block; edits here are overwritten) -->`nold`n<!-- END gai -->`ntail`n"
         [System.IO.File]::WriteAllText($managedPath, $existing, [System.Text.UTF8Encoding]::new($false))
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+        $uri = $script:PersonalUri
         $script:Downloads[$uri] = "new`n"
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '(?m)^ user-owned\r?$'
         $log | Should -Match '(?m)^ tail\r?$'
         $log | Should -Match '(?m)^-old\r?$'
@@ -183,12 +301,12 @@ Describe 'gai run logging' {
     }
 
     It 'diffs UTF-8 content with a byte-order mark as text' {
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/hooks/no-ai-attribution.json'
+        $uri = $script:HookUri
         $script:Downloads[$uri] = [byte[]]([System.Text.UTF8Encoding]::new($true).GetPreamble() + [System.Text.UTF8Encoding]::new($false).GetBytes("new`n"))
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Not -Match '(?m)^binary content diff omitted$'
         $log | Should -Match '(?m)^\+.*new'
     }
@@ -197,12 +315,12 @@ Describe 'gai run logging' {
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
         $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
         [System.IO.File]::WriteAllBytes($destination, [byte[]]@())
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+        $uri = $script:PersonalUri
         $script:Downloads[$uri] = "new`n"
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '@@ -0,0 \+1,1 @@'
         $log | Should -Not -Match '(?m)^new empty file$'
     }
@@ -215,12 +333,12 @@ Describe 'gai run logging' {
         [System.IO.File]::WriteAllText($destination, ($oldLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
         $newLines = 1..10 | ForEach-Object { "line$_" }
         $newLines[4] = 'new'
-        $uri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD/.github/copilot-instructions.md'
+        $uri = $script:PersonalUri
         $script:Downloads[$uri] = ($newLines -join "`n") + "`n"
 
         gai | Out-Null
 
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '@@ -2,7 \+2,7 @@'
         $log | Should -Match '(?m)^ line2$'
         $log | Should -Match '(?m)^ line8$'
@@ -235,7 +353,7 @@ Describe 'gai run logging' {
 
         @($updateErrors).Count | Should -BeGreaterThan 0
         Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/powershell.md') | Should -BeTrue
-        $log = [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log'))
+        $log = Read-GaiLog
         $log | Should -Match '(?m)^source failure name=jakehildreth:'
         $log | Should -Match '(?m)^source success name=awesome-copilot:'
         $log | Should -Match '(?m)^status=Failed$'
@@ -245,8 +363,12 @@ Describe 'gai run logging' {
     }
 
     It 'warns and continues writes when log privacy cannot be enforced' {
-        Mock chmod {
-            if ($args[0] -eq '600') { throw 'Injected privacy failure.' }
+        if ($script:IsWindowsPlatform) {
+            Mock Set-Acl { throw 'Injected Windows ACL failure.' }
+        } else {
+            Mock chmod {
+                if ($args[0] -eq '600') { throw 'Injected Unix privacy failure.' }
+            }
         }
         $warningPath = Join-Path -Path $TestDrive -ChildPath 'privacy-warnings.txt'
 
@@ -254,7 +376,7 @@ Describe 'gai run logging' {
 
         [System.IO.File]::ReadAllText($warningPath) | Should -Match 'private permissions'
         Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md') | Should -BeTrue
-        [System.IO.File]::ReadAllText((Join-Path -Path $script:StateHome -ChildPath 'gai/gai.log')) | Should -Be ''
+        Read-GaiLog | Should -Be ''
     }
 
     It 'warns and continues writes after a later log append failure' {
@@ -279,11 +401,24 @@ Describe 'gai run logging' {
         Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md') | Should -BeTrue
     }
 
-    It 'keeps WhatIf non-mutating outside temporary staging' {
+    It 'keeps existing content, backups, and logs unchanged during WhatIf' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        $backup = "$destination.bak.existing"
+        [System.IO.File]::WriteAllText($destination, 'installed content', [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::WriteAllText($backup, 'existing backup', [System.Text.UTF8Encoding]::new($false))
+        $logPath = Get-GaiLogPath
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $logPath -Parent)
+        [System.IO.File]::WriteAllText($logPath, 'existing log', [System.Text.UTF8Encoding]::new($false))
+        Set-PersonalFixture -Content "replacement content`n"
+
         gai -WhatIf *> $null
 
-        Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath '.agents') | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path -Path $script:StateHome -ChildPath 'gai') | Should -BeFalse
+        [System.IO.File]::ReadAllText($destination) | Should -Be 'installed content'
+        [System.IO.File]::ReadAllText($backup) | Should -Be 'existing backup'
+        [System.IO.File]::ReadAllText($logPath) | Should -Be 'existing log'
+        @(Get-ChildItem -LiteralPath (Split-Path -Path $destination -Parent) -File).Count | Should -Be 2
+        Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath 'AGENTS.md') | Should -BeFalse
     }
 }
 
@@ -298,6 +433,7 @@ Describe 'concurrent gai invocation' {
 param($ProfilePath, $TestHome, $StateHome, $Barrier)
 Set-Variable -Name HOME -Value $TestHome -Scope Global -Force
 $env:XDG_STATE_HOME = $StateHome
+$env:LOCALAPPDATA = $StateHome
 function Set-PSReadLineKeyHandler { param($Chord, $Function) }
 function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
@@ -333,7 +469,8 @@ gai | Out-Null
             $stdout = Join-Path -Path $TestDrive -ChildPath "concurrent-$index.out"
             $stderr = Join-Path -Path $TestDrive -ChildPath "concurrent-$index.err"
             $arguments = @('-NoLogo', '-NoProfile', '-File', $runnerPath, $script:ProfilePath, $testHome, $stateHome, $barrier)
-            $processes += Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $powerShellPath = (Get-Process -Id $PID).Path
+            $processes += Start-Process -FilePath $powerShellPath -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         }
 
         foreach ($process in $processes) {
@@ -351,20 +488,27 @@ gai | Out-Null
 
 Describe 'gai -LogPath' {
     BeforeEach {
-        $script:TestHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
-        $null = New-Item -ItemType Directory -Path $script:TestHome
-        Set-Variable -Name HOME -Value $script:TestHome -Scope Global -Force
-        $script:StateHome = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
-        $env:XDG_STATE_HOME = $script:StateHome
+        Initialize-GaiTest
     }
 
-    It 'fails without creating the state directory when the log is missing' {
-        $output = gai -LogPath 2>&1
-        $LASTEXITCODE = 0
+    It 'returns a failing status without creating the state directory when the log is missing' {
+        $output = gai -LogPath -ErrorAction SilentlyContinue -ErrorVariable logPathErrors 2>&1
+        $logPathSucceeded = $?
 
-        $output | Should -Not -BeNullOrEmpty
-        "$output" | Should -Match 'gai\.log'
+        $logPathSucceeded | Should -BeFalse
+        @($logPathErrors).Count | Should -BeGreaterThan 0
+        "$($logPathErrors[0].Exception.Message)" | Should -Match 'gai\.log'
         Test-Path -LiteralPath (Join-Path -Path $script:StateHome -ChildPath 'gai') | Should -BeFalse
+    }
+
+    It 'rejects drive-relative and root-relative LOCALAPPDATA paths' -Skip:(-not $script:IsWindowsPlatform) -ForEach @('C:relative', '\root-relative') {
+        $env:LOCALAPPDATA = $_
+        $fallbackDirectory = Join-Path -Path $script:TestHome -ChildPath 'AppData/Local/gai'
+        $null = New-Item -ItemType Directory -Path $fallbackDirectory
+        $fallbackLog = Join-Path -Path $fallbackDirectory -ChildPath 'gai.log'
+        [System.IO.File]::WriteAllText($fallbackLog, 'existing log')
+
+        gai -LogPath | Should -Be $fallbackLog
     }
 
     It 'rejects invalid arguments through native parameter binding before downloads' {

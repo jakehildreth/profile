@@ -1,5 +1,5 @@
 # DollarSignPROFILE.ps1
-# Version 2026.12.191708
+# Version 2026.12.191731
 # https://github.com/jakehildreth/profile/profiles/DollarSignPROFILE.ps1
 
 #region Self-Update
@@ -189,10 +189,18 @@ function Install-AgentContent {
 
         Prints the existing run-log path without downloading or updating content.
 
+    .PARAMETER LogPath
+        Prints the existing continuous run-log path without downloading or updating content.
+        Returns an error when the log does not exist and never creates the state directory.
+
     .OUTPUTS
         System.Management.Automation.PSCustomObject
 
         One object per source with Source, Status, FilesWritten, and Message properties.
+
+        System.String
+
+        The existing run-log path when LogPath is specified.
 
     .NOTES
         Requires network access to github.com and raw.githubusercontent.com. Unauthenticated GitHub
@@ -201,14 +209,14 @@ function Install-AgentContent {
     #>
     [Alias('gai')]
     [CmdletBinding(SupportsShouldProcess)]
-    [OutputType([pscustomobject])]
+    [OutputType([pscustomobject], [string])]
     param(
         [switch]$LogPath
     )
 
     $isWindowsPlatform = $PSVersionTable.PSEdition -ne 'Core' -or $IsWindows
     $stateBasePath = if ($isWindowsPlatform) {
-        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA) -and [System.IO.Path]::IsPathRooted($env:LOCALAPPDATA)) {
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA) -and $env:LOCALAPPDATA -match '^(?:[A-Za-z]:[\\/]|\\\\)') {
             $env:LOCALAPPDATA
         } else {
             Join-Path -Path $HOME -ChildPath 'AppData/Local'
@@ -249,8 +257,18 @@ function Install-AgentContent {
     $agentsPath = Join-Path -Path $HOME -ChildPath '.agents'
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
-    # Appends plain UTF-8 run records without allowing logging failures to block installation.
     function Write-RunLog {
+        <#
+        .SYNOPSIS
+            Appends a record to the continuous gai run log.
+        .DESCRIPTION
+            Writes plain UTF-8 without ANSI escape sequences. Logging failures produce a warning
+            and never stop content installation.
+        .PARAMETER Text
+            The complete run-log record to append.
+        .OUTPUTS
+            None
+        #>
         param([Parameter(Mandatory)][string]$Text)
         if (-not $runState.LogEnabled) { return }
         try {
@@ -350,34 +368,62 @@ function Install-AgentContent {
         }
     }
 
-    # Builds one canonical UTF-8 unified diff for both terminal presentation and the run log.
     function Get-ContentDiff {
+        <#
+        .SYNOPSIS
+            Builds the canonical diff for one changed file.
+        .DESCRIPTION
+            Returns a unified UTF-8 diff with three context lines, or an explicit omission marker
+            for empty, binary, unsupported-encoding, or over-64-KiB content. The same payload is
+            used by verbose previews and the run log.
+        .PARAMETER Source
+            The complete staged file.
+        .PARAMETER Destination
+            The destination path used in diff headers.
+        .PARAMETER DestinationExists
+            Indicates that an installed destination file exists.
+        .OUTPUTS
+            System.String
+        #>
         param(
             [Parameter(Mandatory)][string]$Source,
             [Parameter(Mandatory)][string]$Destination,
-            [Parameter(Mandatory)][bool]$DestinationExists
+            [Parameter(Mandatory)][switch]$DestinationExists
         )
 
         $newBytes = [System.IO.File]::ReadAllBytes($Source)
         $oldBytes = [byte[]]@()
-        if ($DestinationExists) { $oldBytes = [System.IO.File]::ReadAllBytes($Destination) }
+        if ($DestinationExists.IsPresent) { $oldBytes = [System.IO.File]::ReadAllBytes($Destination) }
+        $changeKind = if ($DestinationExists.IsPresent) { 'changed' } else { 'new' }
         $header = "--- $Destination`n+++ $Destination`n"
-        if (-not $DestinationExists -and $newBytes.Length -eq 0) {
+        if (-not $DestinationExists.IsPresent -and $newBytes.Length -eq 0) {
             return $header + 'new empty file' + "`n"
         }
 
+        $containsBinaryControl = {
+            param([byte[]]$Bytes)
+            foreach ($byte in $Bytes) {
+                if (($byte -le 8) -or ($byte -ge 11 -and $byte -le 12) -or ($byte -ge 14 -and $byte -le 31) -or $byte -eq 127) {
+                    return $true
+                }
+            }
+            return $false
+        }
         $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
         try {
+            if ((& $containsBinaryControl $oldBytes) -or (& $containsBinaryControl $newBytes)) {
+                throw [System.Text.DecoderFallbackException]::new()
+            }
             $oldText = $strictUtf8.GetString($oldBytes)
             $newText = $strictUtf8.GetString($newBytes)
         } catch {
-            return $header + 'binary content diff omitted' + "`n"
+            return $header + "change=$changeKind`nbinary content diff omitted`n"
         }
 
         $oldHasFinalNewline = $oldText.EndsWith("`n")
         $newHasFinalNewline = $newText.EndsWith("`n")
-        $oldLines = if ($oldText.Length -eq 0) { @() } else { @($oldText -split "\r\n|\n") }
-        $newLines = if ($newText.Length -eq 0) { @() } else { @($newText -split "\r\n|\n") }
+        $oldLines = @(if ($oldText.Length -eq 0) { @() } else { @($oldText -split "\r\n|\n") })
+        $newLines = @(if ($newText.Length -eq 0) { @() } else { @($newText -split "\r\n|\n") })
         if ($oldHasFinalNewline -and $oldLines.Count -gt 0) { $oldLines = @($oldLines[0..($oldLines.Count - 2)]) }
         if ($newHasFinalNewline -and $newLines.Count -gt 0) { $newLines = @($newLines[0..($newLines.Count - 2)]) }
 
@@ -445,6 +491,16 @@ function Install-AgentContent {
         $changedIndexes = @(for ($index = 0; $index -lt $operations.Count; $index++) {
             if ($operations[$index].Kind -ne ' ') { $index }
         })
+        if ($changedIndexes.Count -eq 0 -and $oldHasFinalNewline -ne $newHasFinalNewline) {
+            # Equal decoded lines still need an edit when only the final newline changes.
+            $operations = [System.Collections.Generic.List[object]]::new()
+            for ($index = 0; $index -lt $oldCount - 1; $index++) {
+                $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $index; NewIndex = $index })
+            }
+            $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $oldCount - 1; NewIndex = -1 })
+            $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $newCount - 1 })
+            $changedIndexes = @(($operations.Count - 2), ($operations.Count - 1))
+        }
         $builder = [System.Text.StringBuilder]::new()
         $null = $builder.Append($header)
         $change = 0
@@ -484,7 +540,7 @@ function Install-AgentContent {
         }
         $diff = $builder.ToString()
         if ($utf8NoBom.GetByteCount($diff) -gt 65536) {
-            return $header + 'large text diff omitted' + "`n"
+            return $header + "change=$changeKind`nlarge text diff omitted`n"
         }
         return $diff
     }
@@ -507,7 +563,7 @@ function Install-AgentContent {
         if (-not $PSCmdlet.ShouldProcess($Destination, 'Write file')) {
             return
         }
-        $contentDiff = Get-ContentDiff -Source $Source -Destination $Destination -DestinationExists $destinationExists
+        $contentDiff = Get-ContentDiff -Source $Source -Destination $Destination -DestinationExists:$destinationExists
         if ($VerbosePreference -eq 'Continue') {
             foreach ($diffLine in ($contentDiff.TrimEnd("`n") -split "`n")) {
                 if ($diffLine.StartsWith('-') -and -not $diffLine.StartsWith('---')) {
