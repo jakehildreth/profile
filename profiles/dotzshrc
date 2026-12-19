@@ -1,5 +1,5 @@
 # dotzshrc
-# Version 2026.12.191227
+# Version 2026.12.191242
 # https://github.com/jakehildreth/profile/profiles/dotzshrc
 
 #region Self-Update
@@ -184,9 +184,9 @@ __gai_fetch_listed() {
     local repo="$1" filter="$2" dest="$3" tree list src rel
     local url="https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"
     tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "$url")" || { __gai_log "[error] operation=download path=$url"; return 1; }
-    [[ "$(printf '%s' "$tree" | jq -r '.truncated')" == false ]] || return 1
-    list="$(printf '%s' "$tree" | jq -r "$filter")" || return 1
-    [[ -n "$list" ]] || return 1
+    [[ "$(printf '%s' "$tree" | jq -r '.truncated')" == false ]] || { __gai_log "[error] operation=validate-tree path=$url"; return 1; }
+    list="$(printf '%s' "$tree" | jq -r "$filter")" || { __gai_log "[error] operation=filter-tree path=$url"; return 1; }
+    [[ -n "$list" ]] || { __gai_log "[error] operation=empty-filter path=$url"; return 1; }
     while IFS=$'\t' read -r src rel; do
         __gai_fetch "https://raw.githubusercontent.com/$repo/HEAD/$src" "$dest/$rel" || return 1
     done <<< "$list"

@@ -79,7 +79,11 @@ for ((i = 1; i < $#; i++)); do
 done
 case "$url" in
     *api.github.com/repos/jakehildreth/*)
-        payload='{"truncated":false,"tree":[{"type":"blob","path":"skills/writing-voice/SKILL.md"}]}' ;;
+        case "$GAI_STUB_TREE_MODE" in
+            truncated) payload='{"truncated":true,"tree":[]}' ;;
+            empty) payload='{"truncated":false,"tree":[]}' ;;
+            *) payload='{"truncated":false,"tree":[{"type":"blob","path":"skills/writing-voice/SKILL.md"}]}' ;;
+        esac ;;
     *api.github.com/repos/mattpocock/*)
         payload='{"truncated":false,"tree":[{"type":"blob","path":"skills/engineering/testing/SKILL.md"}]}' ;;
     *api.github.com/repos/DietrichGebert/*)
@@ -309,6 +313,38 @@ test_partial_source_failure_continues_and_logs() {
     done < "$HOME/curl.paths"
 }
 
+test_truncated_tree_logs_operation_and_url() {
+    make_sandbox
+    make_fixture_curl
+    GAI_STUB_TREE_MODE=truncated gai > "$HOME/out" 2> "$HOME/err"
+    assert_equal 1 $? 'truncated tree returns failure'
+    assert_contains "$HOME/state/gai/gai.log" '[error] operation=validate-tree path=https://api.github.com/repos/jakehildreth/jakehildreth/git/trees/HEAD?recursive=1' 'truncated tree records operation and API URL'
+}
+
+test_jq_failure_logs_operation_and_url() {
+    make_sandbox
+    make_fixture_curl
+    jq() {
+        if [[ "$2" == '.tree[]'* ]]; then
+            return 1
+        fi
+        command jq "$@"
+    }
+    gai > "$HOME/out" 2> "$HOME/err"
+    local rc=$?
+    unfunction jq
+    assert_equal 1 "$rc" 'jq failure returns failure'
+    assert_contains "$HOME/state/gai/gai.log" '[error] operation=filter-tree path=https://api.github.com/repos/jakehildreth/jakehildreth/git/trees/HEAD?recursive=1' 'jq failure records operation and API URL'
+}
+
+test_empty_tree_filter_logs_operation_and_url() {
+    make_sandbox
+    make_fixture_curl
+    GAI_STUB_TREE_MODE=empty gai > "$HOME/out" 2> "$HOME/err"
+    assert_equal 1 $? 'empty tree filter returns failure'
+    assert_contains "$HOME/state/gai/gai.log" '[error] operation=empty-filter path=https://api.github.com/repos/jakehildreth/jakehildreth/git/trees/HEAD?recursive=1' 'empty filter records operation and API URL'
+}
+
 test_staging_failure_records_terminal_source_outcome() {
     make_sandbox
     make_fixture_curl
@@ -463,6 +499,9 @@ run_test test_large_text_diff_is_omitted
 run_test test_managed_markdown_diff_includes_user_context
 run_test test_home_fallback_log_location
 run_test test_partial_source_failure_continues_and_logs
+run_test test_truncated_tree_logs_operation_and_url
+run_test test_jq_failure_logs_operation_and_url
+run_test test_empty_tree_filter_logs_operation_and_url
 run_test test_staging_failure_records_terminal_source_outcome
 run_test test_write_failure_is_logged_and_update_continues
 run_test test_terminal_stdout_uses_diff_colors
