@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE="$ROOT/profiles/dotbashrc"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+FAILURES=0
+BASE_PATH="$PATH"
+
+fail() { printf 'not ok - %s\n' "$1" >&2; FAILURES=$((FAILURES + 1)); }
+pass() { printf 'ok - %s\n' "$1"; }
+
+new_case() {
+    CASE="$TMP/case-$RANDOM-$RANDOM"
+    mkdir -p "$CASE/home" "$CASE/bin" "$CASE/state" "$CASE/tmp"
+    HOME="$CASE/home"
+    XDG_STATE_HOME="$CASE/state"
+    TMPDIR="$CASE/tmp"
+    export HOME XDG_STATE_HOME TMPDIR
+    cat > "$CASE/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+out=''
+while (( $# )); do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -H|--connect-timeout) shift 2 ;;
+        --create-dirs) shift ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+if [[ "$url" == *api.github.com* ]]; then
+    case "$url" in
+        *jakehildreth/jakehildreth*) body='{"truncated":false,"tree":[{"type":"blob","path":"skills/writing-voice/SKILL.md"}]}' ;;
+        *mattpocock/skills*) body='{"truncated":false,"tree":[{"type":"blob","path":"skills/engineering/testing/SKILL.md"}]}' ;;
+        *DietrichGebert/ponytail*) body='{"truncated":false,"tree":[{"type":"blob","path":"skills/ponytail/SKILL.md"}]}' ;;
+        *) exit 1 ;;
+    esac
+    printf '%s\n' "$body"
+    exit 0
+fi
+if [[ -n "${FAIL_URL_PATTERN:-}" && "$url" == *"$FAIL_URL_PATTERN"* ]]; then
+    exit 22
+fi
+[[ -n "${DOWNLOAD_DELAY:-}" ]] && sleep "$DOWNLOAD_DELAY"
+[[ -n "$out" ]] || exit 1
+mkdir -p "$(dirname "$out")"
+if [[ -n "${FIXTURE_RAW_FILE:-}" && "$url" == *hooks/no-ai-attribution.json ]]; then
+    cp "$FIXTURE_RAW_FILE" "$out"
+    exit 0
+fi
+case "$url" in
+    *copilot-instructions.md)
+        if [[ -n "${FIXTURE_PERSONAL_FILE:-}" ]]; then
+            cp "${FIXTURE_PERSONAL_FILE}" "$out"
+        else
+            printf '%s\n' '---' 'applyTo: all' '---' "${FIXTURE_PERSONAL:-personal fixture}" > "$out"
+        fi
+        ;;
+    *powershell-pester-6.instructions.md) printf 'pester fixture\n' > "$out" ;;
+    *powershell.instructions.md) printf 'powershell fixture\n' > "$out" ;;
+    *csharp.instructions.md) printf 'csharp fixture\n' > "$out" ;;
+    *) printf 'fixture: %s\n' "$url" > "$out" ;;
+esac
+STUB
+    chmod +x "$CASE/bin/curl"
+    PATH="$CASE/bin:$BASE_PATH"
+    export PATH
+    # The self-update bootstrap is interactive-only; tests source non-interactively.
+    . "$PROFILE"
+}
+
+new_case
+output="$(gai --bogus 2>"$CASE/stderr")"
+status=$?
+[[ $status -eq 2 && -z "$output" ]] && pass 'invalid option returns status 2 without stdout' || fail 'invalid option returns status 2 without stdout'
+[[ -s "$CASE/stderr" ]] && pass 'invalid option writes stderr' || fail 'invalid option writes stderr'
+[[ ! -e "$CASE/state/gai" ]] && pass 'invalid option creates no state directory' || fail 'invalid option creates no state directory'
+
+output="$(gai --log-path 2>"$CASE/stderr")"
+status=$?
+[[ $status -ne 0 && -z "$output" && ! -e "$CASE/state/gai" ]] && pass 'missing log path fails without creating state' || fail 'missing log path fails without creating state'
+mkdir -p "$CASE/state/gai"
+printf 'existing\n' > "$CASE/state/gai/gai.log"
+output="$(gai --log-path 2>"$CASE/stderr")"
+status=$?
+[[ $status -eq 0 && "$output" == "$CASE/state/gai/gai.log" ]] && pass 'existing log path prints only its path' || fail 'existing log path prints only its path'
+
+output="$(gai 2>"$CASE/stderr")"
+status=$?
+log="$CASE/state/gai/gai.log"
+[[ $status -eq 0 ]] && pass 'concise update succeeds with fixture downloads' || fail "concise update succeeds with fixture downloads: $(cat "$CASE/stderr")"
+[[ -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/AGENTS.md" ]] && pass 'update installs and distributes content' || fail 'update installs and distributes content'
+[[ -f "$log" ]] && pass 'normal update creates continuous run log' || fail 'normal update creates continuous run log'
+[[ "$output" != *"$log"* ]] && pass 'concise update omits log path' || fail 'concise update omits log path'
+if [[ -f "$log" ]]; then
+    mode="$(stat -f '%Lp' "$log" 2>/dev/null || stat -c '%a' "$log")"
+    [[ "$mode" == 600 ]] && pass 'run log is user-only' || fail 'run log is user-only'
+    grep -q 'file path=' "$log" && pass 'run log records changed files' || fail 'run log records changed files'
+    grep -q 'status=success' "$log" && pass 'run log records final status' || fail 'run log records final status'
+fi
+
+# A second run is quiet about unchanged content; a changed fixture is previewed and logged.
+before_lines="$(wc -l < "$log")"
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+[[ $status -eq 0 && "$output" == *"$log"* && "$output" != *'--- a/'* ]] && pass 'verbose unchanged run prints path but no diffs' || fail 'verbose unchanged run prints path but no diffs'
+FIXTURE_PERSONAL='changed fixture'
+export FIXTURE_PERSONAL
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_PERSONAL
+[[ $status -eq 0 && "$output" == *'-personal fixture'* && "$output" == *'+changed fixture'* ]] && pass 'verbose changed run shows unified content diff' || fail 'verbose changed run shows unified content diff'
+[[ "$output" != *$'\033['* ]] && pass 'redirected verbose output has no ANSI colors' || fail 'redirected verbose output has no ANSI colors'
+[[ -n "$(find "$HOME/.agents/instructions" -name 'personal.md.bak.*' -print -quit)" ]] && pass 'changed file retains backup' || fail 'changed file retains backup'
+grep -q 'kind=changed backup=.*personal.md.bak.' "$log" && pass 'changed-file log names backup' || fail 'changed-file log names backup'
+grep -q '^-personal fixture$' "$log" && grep -q '^+changed fixture$' "$log" && pass 'log contains canonical changed diff' || fail 'log contains canonical changed diff'
+(( $(wc -l < "$log") > before_lines )) && pass 'continuous log appends subsequent runs' || fail 'continuous log appends subsequent runs'
+
+# New empty and binary files retain explicit, bounded representations.
+new_case
+: > "$CASE/empty"
+FIXTURE_PERSONAL_FILE="$CASE/empty"
+export FIXTURE_PERSONAL_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_PERSONAL_FILE
+[[ $status -eq 0 && "$output" == *'new empty file'* ]] && pass 'new empty file has explicit marker' || fail 'new empty file has explicit marker'
+new_case
+printf '\377\376\000binary' > "$CASE/binary"
+FIXTURE_RAW_FILE="$CASE/binary"
+export FIXTURE_RAW_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_RAW_FILE
+[[ $status -eq 0 && "$output" == *'binary content diff omitted'* ]] && pass 'invalid UTF-8 uses binary omission marker' || fail 'invalid UTF-8 uses binary omission marker'
+cmp -s "$CASE/binary" "$HOME/.agents/hooks/no-ai-attribution.json" && pass 'binary source bytes are preserved' || fail 'binary source bytes are preserved'
+
+new_case
+awk 'BEGIN { for (i = 0; i < 5000; i++) print "abcdefghijklmnopqrstuvwxyz0123456789" }' > "$CASE/large"
+FIXTURE_PERSONAL_FILE="$CASE/large"
+export FIXTURE_PERSONAL_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_PERSONAL_FILE
+[[ $status -eq 0 && "$output" == *'large text diff omitted'* && "$output" != *'+abcdefghijklmnopqrstuvwxyz0123456789'* ]] && pass 'large text diff is omitted without partial hunks' || fail 'large text diff is omitted without partial hunks'
+
+new_case
+printf 'line one\r\nline two' > "$CASE/crlf"
+FIXTURE_RAW_FILE="$CASE/crlf"
+export FIXTURE_RAW_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_RAW_FILE
+[[ $status -eq 0 && "$output" == *'\ No newline at end of file'* ]] && pass 'missing final newline is explicitly marked' || fail 'missing final newline is explicitly marked'
+
+# A failing source does not prevent later sources or distribution.
+new_case
+FAIL_URL_PATTERN='awesome-copilot'
+export FAIL_URL_PATTERN
+output="$(gai 2>"$CASE/stderr")"
+status=$?
+unset FAIL_URL_PATTERN
+[[ $status -ne 0 && -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/.agents/skills/ponytail/SKILL.md" && -f "$HOME/AGENTS.md" ]] && pass 'partial source failure continues other sources and distribution' || fail 'partial source failure continues other sources and distribution'
+grep -q 'source-failure name=awesome-copilot' "$CASE/state/gai/gai.log" && grep -q 'status=failure' "$CASE/state/gai/gai.log" && pass 'partial failure records source and final failure' || fail 'partial failure records source and final failure'
+[[ -z "$(find "$CASE/tmp" -mindepth 1 -print -quit)" ]] && pass 'failed source staging is discarded' || fail 'failed source staging is discarded'
+
+# Relative XDG paths use the home fallback.
+new_case
+XDG_STATE_HOME='relative/state'
+export XDG_STATE_HOME
+gai >/dev/null 2>"$CASE/stderr"
+[[ -f "$HOME/.local/state/gai/gai.log" && ! -e "$CASE/relative" ]] && pass 'relative XDG state path uses home fallback' || fail 'relative XDG state path uses home fallback'
+
+# Concurrent public commands terminate and leave complete destination bytes.
+new_case
+DOWNLOAD_DELAY=0.05
+export DOWNLOAD_DELAY
+(gai >"$CASE/one.out" 2>"$CASE/one.err") & pid_one=$!
+(gai >"$CASE/two.out" 2>"$CASE/two.err") & pid_two=$!
+wait "$pid_one"; one_status=$?
+wait "$pid_two"; two_status=$?
+unset DOWNLOAD_DELAY
+[[ $one_status -eq 0 && $two_status -eq 0 && -s "$HOME/AGENTS.md" ]] && pass 'concurrent updates terminate with valid destination content' || fail 'concurrent updates terminate with valid destination content'
+
+# UTF-8 BOM text remains diffable; empty transitions use ordinary unified diffs.
+new_case
+printf '\357\273\277bom text\n' > "$CASE/bom"
+FIXTURE_RAW_FILE="$CASE/bom"
+export FIXTURE_RAW_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_RAW_FILE
+[[ $status -eq 0 && "$output" == *'@@ -0,0 +1 @@'* && "$output" != *'binary content diff omitted'* ]] && pass 'UTF-8 BOM content receives a text diff' || fail 'UTF-8 BOM content receives a text diff'
+: > "$HOME/.agents/hooks/no-ai-attribution.json"
+FIXTURE_RAW_FILE="$CASE/bom"
+export FIXTURE_RAW_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_RAW_FILE
+[[ $status -eq 0 && "$output" == *'@@ -0,0 +1 @@'* && "$output" != *'new empty file'* ]] && pass 'empty-to-text transition uses unified diff' || fail 'empty-to-text transition uses unified diff'
+: > "$CASE/empty"
+FIXTURE_RAW_FILE="$CASE/empty"
+export FIXTURE_RAW_FILE
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_RAW_FILE
+[[ $status -eq 0 && "$output" == *'@@ -1 +0,0 @@'* && "$output" != *'new empty file'* ]] && pass 'text-to-empty transition uses unified diff' || fail 'text-to-empty transition uses unified diff'
+
+# Managed Markdown previews use the complete destination file as context.
+new_case
+mkdir -p "$HOME"
+printf 'user-owned before\n<!-- BEGIN gai -->\nold managed\n<!-- END gai -->\nuser-owned after\n' > "$HOME/AGENTS.md"
+FIXTURE_PERSONAL='new managed'
+export FIXTURE_PERSONAL
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset FIXTURE_PERSONAL
+[[ $status -eq 0 && "$output" == *' user-owned before'* && "$output" == *' user-owned after'* && "$output" == *'+new managed'* ]] && pass 'managed Markdown diff includes whole-file user context' || fail 'managed Markdown diff includes whole-file user context'
+
+# Privacy enforcement failure disables appends but never content installation.
+new_case
+cat > "$CASE/bin/chmod" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == 600 && "${2:-}" == */gai.log ]]; then exit 1; fi
+/bin/chmod "$@"
+STUB
+chmod +x "$CASE/bin/chmod"
+enable -n chmod 2>/dev/null || true
+hash -r
+output="$(gai 2>"$CASE/stderr")"
+status=$?
+[[ $status -eq 0 && -f "$HOME/.agents/instructions/personal.md" ]] && pass 'privacy failure does not block content writes' || fail 'privacy failure does not block content writes'
+grep -q 'private run log unavailable' "$CASE/stderr" && pass 'privacy failure emits warning' || fail 'privacy failure emits warning'
+[[ ! -s "$CASE/state/gai/gai.log" ]] && pass 'privacy failure prevents log append' || fail 'privacy failure prevents log append'
+
+# A later append failure also warns and leaves installed content valid.
+new_case
+cat > "$CASE/bin/touch" <<'STUB'
+#!/usr/bin/env bash
+/usr/bin/touch "$@" || exit
+if [[ "${1:-}" == */gai.log ]]; then
+    /bin/rm -f "$1"
+    /bin/mkdir "$1"
+fi
+STUB
+chmod +x "$CASE/bin/touch"
+hash -r
+output="$(gai 2>"$CASE/stderr")"
+status=$?
+[[ $status -eq 0 && -f "$HOME/.agents/instructions/personal.md" ]] && pass 'append failure does not block content writes' || fail 'append failure does not block content writes'
+grep -q 'run log append failed' "$CASE/stderr" && pass 'append failure emits warning' || fail "append failure emits warning: $(cat "$CASE/stderr")"
+
+exit "$FAILURES"

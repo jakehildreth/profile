@@ -1,5 +1,5 @@
 # dotbashrc
-# Version 2026.10.262227
+# Version 2026.12.191211
 # https://github.com/jakehildreth/profile/profiles/dotbashrc
 
 #region Self-Update
@@ -109,18 +109,85 @@ __gai_instr() {
     return $rc
 }
 
+__gai_log_init() {
+    __GAI_LOG="$(__gai_log_file)"
+    __GAI_LOG_OK=1
+    if ! mkdir -p "$(dirname "$__GAI_LOG")" || ! touch "$__GAI_LOG" || ! chmod 600 "$__GAI_LOG"; then
+        printf '[!] gai: private run log unavailable; logging disabled: %s\n' "$__GAI_LOG" >&2
+        __GAI_LOG_OK=0
+    fi
+}
+
+__gai_log() {
+    (( __GAI_LOG_OK )) || return 0
+    if ! printf '%s\n' "$*" >> "$__GAI_LOG"; then
+        printf '[!] gai: run log append failed; logging disabled: %s\n' "$__GAI_LOG" >&2
+        __GAI_LOG_OK=0
+    fi
+}
+
+# Build the canonical payload once so terminal presentation and log records agree.
+__gai_diff() {
+    local src="$1" dst="$2" kind="$3" old size rc
+    __GAI_DIFF=''
+    if [[ "$kind" == new && ! -s "$src" ]]; then
+        __GAI_DIFF="path: $dst"$'\n'"kind: new"$'\n''new empty file'
+        return 0
+    fi
+    if ! iconv -f UTF-8 -t UTF-8 "$src" >/dev/null 2>&1 || { [[ -f "$dst" ]] && ! iconv -f UTF-8 -t UTF-8 "$dst" >/dev/null 2>&1; }; then
+        __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''binary content diff omitted'
+        return 0
+    fi
+    old="$dst"
+    if [[ "$kind" == new ]]; then
+        old="$(mktemp)" || return 1
+    fi
+    __GAI_DIFF="$(diff -u --label "a/$dst" --label "b/$dst" "$old" "$src")"
+    rc=$?
+    [[ "$kind" == new ]] && rm -f "$old"
+    (( rc <= 1 )) || return 1
+    size="$(printf '%s' "$__GAI_DIFF" | wc -c | tr -d ' ')"
+    if (( size > 65536 )); then
+        __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''large text diff omitted'
+    fi
+    return 0
+}
+
+__gai_preview() {
+    local line
+    if [[ -t 1 ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                -*) printf '\033[31m%s\033[0m\n' "$line" ;;
+                +*) printf '\033[32m%s\033[0m\n' "$line" ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done <<< "$__GAI_DIFF"
+    else
+        printf '%s\n' "$__GAI_DIFF"
+    fi
+}
+
 # Copy src to dst; back dst up first when its content would change.
 __gai_put() {
-    local src="$1" dst="$2"
+    local src="$1" dst="$2" kind=new backup=''
     [[ "$src" -ef "$dst" ]] && return 0
-    mkdir -p "$(dirname "$dst")" || return 1
     if [[ -e "$dst" ]]; then
         cmp -s "$src" "$dst" && return 0
-        cp "$dst" "$dst.bak.$__GAI_TS" || return 1
+        kind=changed
+        backup="$dst.bak.$__GAI_TS"
     fi
-    cp "$src" "$dst" || return 1
+    __gai_diff "$src" "$dst" "$kind" || { __gai_log "error operation=diff path=$dst"; return 1; }
+    (( __GAI_VERBOSE )) && __gai_preview
+    mkdir -p "$(dirname "$dst")" || { __gai_log "error operation=mkdir path=$(dirname "$dst")"; return 1; }
+    if [[ -n "$backup" ]]; then
+        cp "$dst" "$backup" || { __gai_log "error operation=backup path=$dst"; return 1; }
+    fi
+    cp "$src" "$dst" || { __gai_log "error operation=write path=$dst"; return 1; }
     [[ "$dst" == *.sh ]] && chmod +x "$dst"
     __GAI_CHANGED=$((__GAI_CHANGED + 1))
+    __gai_log "file path=$dst kind=$kind backup=${backup:-none}"
+    __gai_log "$__GAI_DIFF"
     return 0
 }
 
@@ -195,11 +262,14 @@ __gai_src_ponytail() {
 # Fetch a source into a temp dir; write it to ~/.agents only if every fetch worked.
 __gai_run() {
     local stage rc=0
-    stage="$(mktemp -d)" || return 1
+    __gai_log "source-start name=$1"
+    stage="$(mktemp -d)" || { __gai_log "source-failure name=$1 error=staging"; return 1; }
     if "$2" "$stage" && __gai_copytree "$stage" "$HOME/.agents"; then
         printf '[+] %s\n' "$1"
+        __gai_log "source-success name=$1"
     else
         printf '[x] %s failed; skipped\n' "$1" >&2
+        __gai_log "source-failure name=$1"
         rc=1
     fi
     rm -rf "$stage"
@@ -243,18 +313,51 @@ __gai_distribute() {
     return 0
 }
 
+__gai_log_file() {
+    if [[ -n "${XDG_STATE_HOME:-}" && "$XDG_STATE_HOME" == /* ]]; then
+        printf '%s/gai/gai.log\n' "${XDG_STATE_HOME%/}"
+    else
+        printf '%s/.local/state/gai/gai.log\n' "$HOME"
+    fi
+}
+
 gai() {
-    local rc=0
+    local rc=0 verbose=0 log_path=0
+    while (( $# > 0 )); do
+        case "$1" in
+            --verbose) verbose=1 ;;
+            --log-path) log_path=1 ;;
+            *) printf '[x] gai: invalid argument: %s\n' "$1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    if (( log_path )); then
+        (( verbose == 0 )) || { printf '[x] gai: --log-path cannot be combined with --verbose\n' >&2; return 2; }
+        local log_file
+        log_file="$(__gai_log_file)"
+        [[ -f "$log_file" ]] || { printf '[x] gai: run log does not exist: %s\n' "$log_file" >&2; return 1; }
+        printf '%s\n' "$log_file"
+        return 0
+    fi
     command -v curl >/dev/null || { printf '[x] gai needs curl\n' >&2; return 1; }
     command -v jq >/dev/null || { printf '[x] gai needs jq (brew install jq / apt install jq)\n' >&2; return 1; }
     __GAI_TS="$(date +%Y%m%d%H%M%S)"
     __GAI_CHANGED=0
+    __GAI_VERBOSE=$verbose
+    __gai_log_init
+    (( verbose )) && printf '[i] run log: %s\n' "$__GAI_LOG"
+    __gai_log "run-start utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) shell=bash pid=$$"
     __gai_run 'jakehildreth: instructions, hooks, skills' __gai_src_own || rc=1
     __gai_run 'awesome-copilot: instructions, agents, skills' __gai_src_awesome || rc=1
     __gai_run 'mattpocock/skills' __gai_src_pocock || rc=1
     __gai_run 'DietrichGebert/ponytail' __gai_src_ponytail || rc=1
-    __gai_distribute || { printf '[x] distribute failed\n' >&2; rc=1; }
+    __gai_distribute || { printf '[x] distribute failed\n' >&2; __gai_log 'error operation=distribute path=none'; rc=1; }
     printf '[i] %s file(s) written; replaced files are kept as *.bak.%s\n' "$__GAI_CHANGED" "$__GAI_TS"
+    if (( rc )); then
+        __gai_log "run-end utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) status=failure files-written=$__GAI_CHANGED"
+    else
+        __gai_log "run-end utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) status=success files-written=$__GAI_CHANGED"
+    fi
     return $rc
 }
 
