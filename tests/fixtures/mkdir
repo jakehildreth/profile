@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+for last; do :; done
+if test "${GAI_TEST_FAIL_MKDIR:-}" = 1; then
+    case "$last" in
+        */instructions)
+            exit 1
+            ;;
+    esac
+fi
+/bin/mkdir "$@" || exit $?
+if test "${GAI_TEST_FAIL_EMPTY_WRITE:-}" = 1; then
+    case "$last" in
+        */instructions)
+            /bin/mkdir "$last/personal.md"
+            ;;
+    esac
+fi

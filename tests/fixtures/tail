@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_TAIL:-}" = 1 || test "${GAI_TEST_FAIL_FIRST_TAIL:-}" = 1; then
+    count=0
+    if test -f "$GAI_TEST_TAIL_STATE"; then
+        count=$(/bin/cat "$GAI_TEST_TAIL_STATE")
+    fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$GAI_TEST_TAIL_STATE"
+    if test "${GAI_TEST_FAIL_TAIL:-}" = 1 && test "$count" -gt 1; then
+        exit 1
+    fi
+    if test "${GAI_TEST_FAIL_FIRST_TAIL:-}" = 1 && test "$count" -eq 1; then
+        exit 1
+    fi
+fi
+/usr/bin/tail "$@"
