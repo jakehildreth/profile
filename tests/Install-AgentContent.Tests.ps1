@@ -156,6 +156,15 @@ Describe 'gai run logging' {
             $mode = (& stat -f '%Lp' $logPath 2>$null)
             if ($LASTEXITCODE -ne 0) { $mode = (& stat -c '%a' $logPath) }
             "$mode" | Should -Be '600'
+        } else {
+            $acl = Get-Acl -LiteralPath $logPath
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $rules = @($acl.Access)
+            $rules.Count | Should -Be 1
+            $rules[0].IsInherited | Should -BeFalse
+            $rules[0].AccessControlType | Should -Be Allow
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rules[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) | Should -Be $currentSid
         }
     }
 
@@ -247,6 +256,41 @@ Describe 'gai run logging' {
         $log = Read-GaiLog
         $log | Should -Match '(?m)^@@ -1,1 \+1,1 @@$'
         $log | Should -Match '(?m)^-line\r?\n\+line\r?\n\\ No newline at end of file\r?$'
+    }
+
+    It 'marks the final line when another edit creates multiple hunks' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        $oldLines = 1..10 | ForEach-Object { "line$_" }
+        $newLines = @($oldLines)
+        $newLines[1] = 'changed'
+        [System.IO.File]::WriteAllText($destination, ($oldLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
+        Set-HookFixture -Content ([byte[]]([System.Text.UTF8Encoding]::new($false).GetBytes(($newLines -join "`n") + "`n")))
+
+        gai | Out-Null
+
+        $diff = Get-DiffPayload -Text (Read-GaiLog) -Destination $destination
+        [regex]::Matches($diff, '(?m)^@@ ').Count | Should -Be 2
+        $diff | Should -Match '(?m)^-line2\r?\n\+changed\r?$'
+        $diff | Should -Match '(?m)^-line10\r?\n\\ No newline at end of file\r?\n\+line10\r?$'
+    }
+
+    It 'colors only the two file headers as headers' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        [System.IO.File]::WriteAllText($destination, "--- old`n", [System.Text.UTF8Encoding]::new($false))
+        Set-PersonalFixture -Content "+++ new`n"
+        $script:ColoredHostLines = @()
+        Mock Write-Host {
+            $script:ColoredHostLines += [pscustomobject]@{ Text = "$Object"; Color = $ForegroundColor }
+        }
+
+        gai -Verbose | Out-Null
+
+        @($script:ColoredHostLines | Where-Object { $_.Text -eq "--- $destination" -and -not $_.Color }).Count | Should -Be 1
+        @($script:ColoredHostLines | Where-Object { $_.Text -eq "+++ $destination" -and -not $_.Color }).Count | Should -Be 1
+        @($script:ColoredHostLines | Where-Object { $_.Text -eq '---- old' -and $_.Color -eq 'Red' }).Count | Should -BeGreaterOrEqual 1
+        @($script:ColoredHostLines | Where-Object { $_.Text -eq '++++ new' -and $_.Color -eq 'Green' }).Count | Should -BeGreaterOrEqual 1
     }
 
     It 'recognizes CRLF and marks a missing final newline' {
@@ -399,6 +443,13 @@ Describe 'gai run logging' {
 
         [System.IO.File]::ReadAllText($warningPath) | Should -Match 'Could not append'
         Test-Path -LiteralPath (Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md') | Should -BeTrue
+    }
+
+    It 'does not create a state directory or run log during WhatIf without existing state' {
+        gai -WhatIf *> $null
+
+        Test-Path -LiteralPath (Join-Path -Path $script:StateHome -ChildPath 'gai') | Should -BeFalse
+        Test-Path -LiteralPath (Get-GaiLogPath) | Should -BeFalse
     }
 
     It 'keeps existing content, backups, and logs unchanged during WhatIf' {

@@ -1,5 +1,5 @@
 # DollarSignPROFILE.ps1
-# Version 2026.12.191731
+# Version 2026.12.191754
 # https://github.com/jakehildreth/profile/profiles/DollarSignPROFILE.ps1
 
 #region Self-Update
@@ -488,19 +488,21 @@ function Install-AgentContent {
         }
         $operations.Reverse()
 
+        if ($oldHasFinalNewline -ne $newHasFinalNewline -and $oldCount -gt 0 -and $newCount -gt 0) {
+            # A shared final line must become a removal and addition to carry an unambiguous marker.
+            for ($index = 0; $index -lt $operations.Count; $index++) {
+                $operation = $operations[$index]
+                if ($operation.Kind -eq ' ' -and $operation.OldIndex -eq $oldCount - 1 -and $operation.NewIndex -eq $newCount - 1) {
+                    $operations.RemoveAt($index)
+                    $operations.Insert($index, [pscustomobject]@{ Kind = '-'; OldIndex = $oldCount - 1; NewIndex = -1 })
+                    $operations.Insert($index + 1, [pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $newCount - 1 })
+                    break
+                }
+            }
+        }
         $changedIndexes = @(for ($index = 0; $index -lt $operations.Count; $index++) {
             if ($operations[$index].Kind -ne ' ') { $index }
         })
-        if ($changedIndexes.Count -eq 0 -and $oldHasFinalNewline -ne $newHasFinalNewline) {
-            # Equal decoded lines still need an edit when only the final newline changes.
-            $operations = [System.Collections.Generic.List[object]]::new()
-            for ($index = 0; $index -lt $oldCount - 1; $index++) {
-                $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $index; NewIndex = $index })
-            }
-            $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $oldCount - 1; NewIndex = -1 })
-            $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $newCount - 1 })
-            $changedIndexes = @(($operations.Count - 2), ($operations.Count - 1))
-        }
         $builder = [System.Text.StringBuilder]::new()
         $null = $builder.Append($header)
         $change = 0
@@ -565,10 +567,12 @@ function Install-AgentContent {
         }
         $contentDiff = Get-ContentDiff -Source $Source -Destination $Destination -DestinationExists:$destinationExists
         if ($VerbosePreference -eq 'Continue') {
-            foreach ($diffLine in ($contentDiff.TrimEnd("`n") -split "`n")) {
-                if ($diffLine.StartsWith('-') -and -not $diffLine.StartsWith('---')) {
+            $diffLines = $contentDiff.TrimEnd("`n") -split "`n"
+            for ($lineIndex = 0; $lineIndex -lt $diffLines.Count; $lineIndex++) {
+                $diffLine = $diffLines[$lineIndex]
+                if ($lineIndex -ge 2 -and $diffLine.StartsWith('-')) {
                     Write-Host $diffLine -ForegroundColor Red
-                } elseif ($diffLine.StartsWith('+') -and -not $diffLine.StartsWith('+++')) {
+                } elseif ($lineIndex -ge 2 -and $diffLine.StartsWith('+')) {
                     Write-Host $diffLine -ForegroundColor Green
                 } else {
                     Write-Host $diffLine
