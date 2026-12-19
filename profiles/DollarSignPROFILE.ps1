@@ -1,5 +1,5 @@
 # DollarSignPROFILE.ps1
-# Version 2026.12.191811
+# Version 2026.12.191828
 # https://github.com/jakehildreth/profile/profiles/DollarSignPROFILE.ps1
 
 #region Self-Update
@@ -427,7 +427,7 @@ function Install-AgentContent {
         if ($oldHasFinalNewline -and $oldLines.Count -gt 0) { $oldLines = @($oldLines[0..($oldLines.Count - 2)]) }
         if ($newHasFinalNewline -and $newLines.Count -gt 0) { $newLines = @($newLines[0..($newLines.Count - 2)]) }
 
-        # Trim shared edges, use a bounded LCS for small edit regions, and fall back to linear edits.
+        # Trim shared edges and use Hirschberg's linear-memory LCS for the remaining edit region.
         $oldCount = $oldLines.Count
         $newCount = $newLines.Count
         $prefixCount = 0
@@ -445,48 +445,107 @@ function Install-AgentContent {
             $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $index; NewIndex = $index })
         }
 
-        if ($oldMiddleCount -gt 0 -and $newMiddleCount -gt 0 -and [int64]$oldMiddleCount * $newMiddleCount -le 65536) {
-            [int[,]] $lcs = New-Object 'int[,]' ($oldMiddleCount + 1), ($newMiddleCount + 1)
-            for ($oldIndex = $oldMiddleCount - 1; $oldIndex -ge 0; $oldIndex--) {
-                for ($newIndex = $newMiddleCount - 1; $newIndex -ge 0; $newIndex--) {
-                    if ($oldLines[$prefixCount + $oldIndex] -ceq $newLines[$prefixCount + $newIndex]) {
-                        $lcs[$oldIndex, $newIndex] = $lcs[($oldIndex + 1), ($newIndex + 1)] + 1
-                    } else {
-                        $lcs[$oldIndex, $newIndex] = [Math]::Max($lcs[($oldIndex + 1), $newIndex], $lcs[$oldIndex, ($newIndex + 1)])
+        function Add-LcsOperations {
+            <#
+            .SYNOPSIS
+                Appends a linear-memory longest-common-subsequence edit script.
+            .DESCRIPTION
+                Uses Hirschberg recursion over original line-array ranges. Two temporary rows
+                determine each split and are released before child recursion.
+            .PARAMETER OldStart
+                First old-line index in this range.
+            .PARAMETER OldLength
+                Number of old lines in this range.
+            .PARAMETER NewStart
+                First new-line index in this range.
+            .PARAMETER NewLength
+                Number of new lines in this range.
+            .OUTPUTS
+                None
+            #>
+            param([int]$OldStart, [int]$OldLength, [int]$NewStart, [int]$NewLength)
+
+            if ($OldLength -eq 0) {
+                for ($newIndex = 0; $newIndex -lt $NewLength; $newIndex++) {
+                    $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $NewStart + $newIndex })
+                }
+                return
+            }
+            if ($NewLength -eq 0) {
+                for ($oldIndex = 0; $oldIndex -lt $OldLength; $oldIndex++) {
+                    $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $OldStart + $oldIndex; NewIndex = -1 })
+                }
+                return
+            }
+            if ($OldLength -eq 1) {
+                $matchIndex = -1
+                for ($newIndex = 0; $newIndex -lt $NewLength; $newIndex++) {
+                    if ($oldLines[$OldStart] -ceq $newLines[$NewStart + $newIndex]) {
+                        $matchIndex = $newIndex
+                        break
                     }
                 }
+                if ($matchIndex -lt 0) {
+                    $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $OldStart; NewIndex = -1 })
+                    for ($newIndex = 0; $newIndex -lt $NewLength; $newIndex++) {
+                        $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $NewStart + $newIndex })
+                    }
+                    return
+                }
+                for ($newIndex = 0; $newIndex -lt $matchIndex; $newIndex++) {
+                    $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $NewStart + $newIndex })
+                }
+                $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $OldStart; NewIndex = $NewStart + $matchIndex })
+                for ($newIndex = $matchIndex + 1; $newIndex -lt $NewLength; $newIndex++) {
+                    $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $NewStart + $newIndex })
+                }
+                return
             }
-            $oldIndex = 0
-            $newIndex = 0
-            while ($oldIndex -lt $oldMiddleCount -and $newIndex -lt $newMiddleCount) {
-                if ($oldLines[$prefixCount + $oldIndex] -ceq $newLines[$prefixCount + $newIndex]) {
-                    $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $prefixCount + $oldIndex; NewIndex = $prefixCount + $newIndex })
-                    $oldIndex++
-                    $newIndex++
-                } elseif ($lcs[($oldIndex + 1), $newIndex] -ge $lcs[$oldIndex, ($newIndex + 1)]) {
-                    $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
-                    $oldIndex++
-                } else {
-                    $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
-                    $newIndex++
+
+            $oldHalfLength = [int]($OldLength / 2)
+            [int[]] $forward = New-Object 'int[]' ($NewLength + 1)
+            for ($oldIndex = 0; $oldIndex -lt $oldHalfLength; $oldIndex++) {
+                $diagonal = 0
+                for ($newIndex = 1; $newIndex -le $NewLength; $newIndex++) {
+                    $above = $forward[$newIndex]
+                    if ($oldLines[$OldStart + $oldIndex] -ceq $newLines[$NewStart + $newIndex - 1]) {
+                        $forward[$newIndex] = $diagonal + 1
+                    } else {
+                        $forward[$newIndex] = [Math]::Max($above, $forward[$newIndex - 1])
+                    }
+                    $diagonal = $above
                 }
             }
-            while ($oldIndex -lt $oldMiddleCount) {
-                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
-                $oldIndex++
+
+            [int[]] $backward = New-Object 'int[]' ($NewLength + 1)
+            for ($oldIndex = 0; $oldIndex -lt ($OldLength - $oldHalfLength); $oldIndex++) {
+                $diagonal = 0
+                for ($newIndex = 1; $newIndex -le $NewLength; $newIndex++) {
+                    $above = $backward[$newIndex]
+                    if ($oldLines[$OldStart + $OldLength - 1 - $oldIndex] -ceq $newLines[$NewStart + $NewLength - $newIndex]) {
+                        $backward[$newIndex] = $diagonal + 1
+                    } else {
+                        $backward[$newIndex] = [Math]::Max($above, $backward[$newIndex - 1])
+                    }
+                    $diagonal = $above
+                }
             }
-            while ($newIndex -lt $newMiddleCount) {
-                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
-                $newIndex++
+
+            $newSplit = 0
+            $bestLength = -1
+            for ($newIndex = 0; $newIndex -le $NewLength; $newIndex++) {
+                $candidateLength = $forward[$newIndex] + $backward[$NewLength - $newIndex]
+                if ($candidateLength -gt $bestLength) {
+                    $bestLength = $candidateLength
+                    $newSplit = $newIndex
+                }
             }
-        } else {
-            for ($oldIndex = 0; $oldIndex -lt $oldMiddleCount; $oldIndex++) {
-                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
-            }
-            for ($newIndex = 0; $newIndex -lt $newMiddleCount; $newIndex++) {
-                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
-            }
+            $forward = $null
+            $backward = $null
+            Add-LcsOperations -OldStart $OldStart -OldLength $oldHalfLength -NewStart $NewStart -NewLength $newSplit
+            Add-LcsOperations -OldStart ($OldStart + $oldHalfLength) -OldLength ($OldLength - $oldHalfLength) -NewStart ($NewStart + $newSplit) -NewLength ($NewLength - $newSplit)
         }
+        Add-LcsOperations -OldStart $prefixCount -OldLength $oldMiddleCount -NewStart $prefixCount -NewLength $newMiddleCount
         for ($index = 0; $index -lt $suffixCount; $index++) {
             $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $prefixCount + $oldMiddleCount + $index; NewIndex = $prefixCount + $newMiddleCount + $index })
         }

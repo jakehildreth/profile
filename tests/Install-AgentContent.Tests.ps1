@@ -323,6 +323,35 @@ Describe 'gai run logging' {
         @($script:ColoredHostLines | Where-Object { $_.Text -eq '++++ new' -and $_.Color -eq 'Green' }).Count | Should -BeGreaterOrEqual 1
     }
 
+    It 'preserves sparse edits in a large region as two normal hunks' {
+        $oldLines = 1..300 | ForEach-Object { "line$_" }
+        $newLines = @($oldLines)
+        $newLines[0] = 'first'
+        $newLines[299] = 'last'
+
+        $diff = Get-HookDiff -OldContent (($oldLines -join "`n") + "`n") -NewContent (($newLines -join "`n") + "`n")
+
+        [regex]::Matches($diff, '(?m)^@@ ').Count | Should -Be 2
+        [regex]::Matches($diff, '(?m)^[-+][^-+]').Count | Should -Be 4
+        $diff | Should -Match '(?m)^-line1\r?\n\+first\r?$'
+        $diff | Should -Match '(?m)^-line300\r?\n\+last\r?$'
+        $diff | Should -Not -Match 'large text diff omitted'
+    }
+
+    It 'keeps sparse long-line edits below the omission boundary' {
+        $oldLines = 1..300 | ForEach-Object { "line$_ $('x' * 180)" }
+        $newLines = @($oldLines)
+        $newLines[0] = "first $('y' * 180)"
+        $newLines[299] = "last $('y' * 180)"
+
+        $diff = Get-HookDiff -OldContent (($oldLines -join "`n") + "`n") -NewContent (($newLines -join "`n") + "`n")
+
+        [System.Text.UTF8Encoding]::new($false).GetByteCount($diff) | Should -BeLessThan 65536
+        [regex]::Matches($diff, '(?m)^@@ ').Count | Should -Be 2
+        [regex]::Matches($diff, '(?m)^[-+][^-+]').Count | Should -Be 4
+        $diff | Should -Not -Match 'large text diff omitted'
+    }
+
     It 'bounds memory for large mismatched inputs and emits the exact omission marker' {
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
         $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
