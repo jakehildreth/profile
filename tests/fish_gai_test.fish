@@ -294,6 +294,16 @@ payload_for $home/stdout $home/.agents/instructions/personal.md >$home/personal.
 check (not string match -q '*@@*' -- (cat $home/personal.payload); echo $status) 'large diff omission contains no hunks'
 
 new_home
+printf '%s\n' '---' 'name: personal' '---' > $fixtures/jakehildreth/jakehildreth/.github/copilot-instructions.md
+string repeat -n 70000 a >> $fixtures/jakehildreth/jakehildreth/.github/copilot-instructions.md
+printf '%s\n' (string repeat -n 70000 a) > $home/expected-personal
+run_gai $home --verbose
+check (test $run_status -eq 0; echo $status) 'large frontmatter instruction succeeds without SIGPIPE rejection'
+check (cmp -s $home/expected-personal $home/.agents/instructions/personal.md; echo $status) 'large frontmatter instruction installs full body'
+check (string match -q '*large text diff omitted*' -- (cat $home/stdout); echo $status) 'large frontmatter instruction emits large-diff omission'
+check (not string match -q '*source-failure: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'large frontmatter instruction keeps source success'
+
+new_home
 set -l boundary_dst $home/.agents/instructions/personal.md
 set -l boundary_size (math 65536 - 28 - 2 '*' (string length $boundary_dst))
 printf '%s\n' (string repeat -n $boundary_size a) > $fixtures/jakehildreth/jakehildreth/.github/copilot-instructions.md
