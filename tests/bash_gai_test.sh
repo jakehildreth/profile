@@ -332,6 +332,17 @@ chmod +x "$CASE/bin/awk"
 gai >/dev/null 2>"$CASE/stderr"
 grep -Eq 'error operation=instruction path=.+/instructions/personal.md' "$CASE/state/gai/gai.log" && pass 'instruction failure logs operation and destination path' || fail 'instruction failure logs operation and destination path'
 
+# Cleanup status cannot reject a successful instruction transformation.
+new_case
+cat > "$CASE/bin/rm" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x "$CASE/bin/rm"
+gai >/dev/null 2>"$CASE/stderr"
+status=$?
+[[ $status -eq 0 && -f "$HOME/.agents/instructions/personal.md" ]] && pass 'instruction cleanup failure does not reject successful update' || fail 'instruction cleanup failure does not reject successful update'
+
 # Privacy enforcement failure disables appends but never content installation.
 new_case
 cat > "$CASE/bin/chmod" <<'STUB'

@@ -115,6 +115,7 @@ __gai_instr() {
         return 1
     }
     rm -f "$tmp"
+    return 0
 }
 
 __gai_log_warning() {
