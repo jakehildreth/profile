@@ -1,5 +1,5 @@
 # DollarSignPROFILE.ps1
-# Version 2026.11.81702
+# Version 2026.12.191708
 # https://github.com/jakehildreth/profile/profiles/DollarSignPROFILE.ps1
 
 #region Self-Update
@@ -179,6 +179,16 @@ function Install-AgentContent {
         downloaded to a temporary directory, and the harness copy step reads the current
         ~/.agents rather than the pending update.
 
+    .EXAMPLE
+        gai -Verbose
+
+        Shows each content diff before its write and prints the continuous run-log path.
+
+    .EXAMPLE
+        gai -LogPath
+
+        Prints the existing run-log path without downloading or updating content.
+
     .OUTPUTS
         System.Management.Automation.PSCustomObject
 
@@ -186,18 +196,106 @@ function Install-AgentContent {
 
     .NOTES
         Requires network access to github.com and raw.githubusercontent.com. Unauthenticated GitHub
-        API calls are limited to 60 per hour per IP.
+        API calls are limited to 60 per hour per IP. Verbose output and the private run log can
+        contain sensitive old and new file content. Logs are retained until deleted manually.
     #>
     [Alias('gai')]
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([pscustomobject])]
-    param()
+    param(
+        [switch]$LogPath
+    )
+
+    $isWindowsPlatform = $PSVersionTable.PSEdition -ne 'Core' -or $IsWindows
+    $stateBasePath = if ($isWindowsPlatform) {
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA) -and [System.IO.Path]::IsPathRooted($env:LOCALAPPDATA)) {
+            $env:LOCALAPPDATA
+        } else {
+            Join-Path -Path $HOME -ChildPath 'AppData/Local'
+        }
+    } else {
+        if (-not [string]::IsNullOrWhiteSpace($env:XDG_STATE_HOME) -and [System.IO.Path]::IsPathRooted($env:XDG_STATE_HOME)) {
+            $env:XDG_STATE_HOME
+        } else {
+            Join-Path -Path $HOME -ChildPath '.local/state'
+        }
+    }
+    $runLogDirectory = Join-Path -Path $stateBasePath -ChildPath 'gai'
+    $runLogPath = Join-Path -Path $runLogDirectory -ChildPath 'gai.log'
+
+    if ($LogPath.IsPresent) {
+        if (Test-Path -LiteralPath $runLogPath -PathType Leaf) {
+            $runLogPath
+        } else {
+            $errorRecord = [System.Management.Automation.ErrorRecord]::new(
+                [System.IO.FileNotFoundException]::new("The gai run log does not exist: $runLogPath", $runLogPath),
+                'RunLogNotFound',
+                [System.Management.Automation.ErrorCategory]::ObjectNotFound,
+                $runLogPath
+            )
+            $PSCmdlet.WriteError($errorRecord)
+        }
+        return
+    }
 
     # Progress rendering makes Invoke-WebRequest very slow in Windows PowerShell 5.1.
     $ProgressPreference = 'SilentlyContinue'
-    $runState = @{ FilesWritten = 0; Timestamp = (Get-Date -Format 'yyyyMMddHHmmss') }
+    $runState = @{
+        FilesWritten = 0
+        Timestamp = (Get-Date -Format 'yyyyMMddHHmmss')
+        LogEnabled = $false
+        LoggingWarnings = 0
+    }
     $agentsPath = Join-Path -Path $HOME -ChildPath '.agents'
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+    # Appends plain UTF-8 run records without allowing logging failures to block installation.
+    function Write-RunLog {
+        param([Parameter(Mandatory)][string]$Text)
+        if (-not $runState.LogEnabled) { return }
+        try {
+            [System.IO.File]::AppendAllText($runLogPath, $Text, $utf8NoBom)
+        } catch {
+            $runState.LoggingWarnings++
+            Write-Warning "Could not append to the gai run log at ${runLogPath}: $($_.Exception.Message)"
+        }
+    }
+
+    if (-not $WhatIfPreference) {
+        try {
+            $null = New-Item -ItemType Directory -Path $runLogDirectory -Force -ErrorAction Stop
+            $logStream = [System.IO.File]::Open($runLogPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+            $logStream.Dispose()
+            if ($isWindowsPlatform) {
+                $acl = Get-Acl -LiteralPath $runLogPath -ErrorAction Stop
+                $acl.SetAccessRuleProtection($true, $false)
+                foreach ($accessRule in @($acl.Access)) {
+                    $null = $acl.RemoveAccessRuleAll($accessRule)
+                }
+                $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+                $accessRule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $identity,
+                    [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    [System.Security.AccessControl.InheritanceFlags]::None,
+                    [System.Security.AccessControl.PropagationFlags]::None,
+                    [System.Security.AccessControl.AccessControlType]::Allow
+                )
+                $null = $acl.AddAccessRule($accessRule)
+                Set-Acl -LiteralPath $runLogPath -AclObject $acl -ErrorAction Stop
+            } else {
+                & chmod 600 $runLogPath
+                if ($LASTEXITCODE -ne 0) { throw "chmod could not set mode 0600 on $runLogPath" }
+            }
+            $runState.LogEnabled = $true
+        } catch {
+            $runState.LoggingWarnings++
+            Write-Warning "Run logging is disabled because private permissions could not be enforced at ${runLogPath}: $($_.Exception.Message)"
+        }
+        Write-RunLog -Text ("--- gai run start ---`nstart={0}`nshell=PowerShell`npid={1}`n" -f [DateTime]::UtcNow.ToString('o'), $PID)
+        if ($VerbosePreference -eq 'Continue') {
+            Write-Host "Run log: $runLogPath"
+        }
+    }
 
     function Save-RemoteFile {
         [CmdletBinding()]
@@ -209,8 +307,13 @@ function Install-AgentContent {
             [string]$Path
         )
 
-        $null = New-Item -ItemType Directory -Path (Split-Path -Path $Path -Parent) -Force -WhatIf:$false -ErrorAction Stop
-        Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        try {
+            $null = New-Item -ItemType Directory -Path (Split-Path -Path $Path -Parent) -Force -WhatIf:$false -ErrorAction Stop
+            Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+        } catch {
+            Write-RunLog -Text "error operation=download path=$Path uri=$Uri message=$($_.Exception.Message)`n"
+            throw
+        }
     }
 
     # Downloads an instruction file and strips its YAML frontmatter.
@@ -247,6 +350,145 @@ function Install-AgentContent {
         }
     }
 
+    # Builds one canonical UTF-8 unified diff for both terminal presentation and the run log.
+    function Get-ContentDiff {
+        param(
+            [Parameter(Mandatory)][string]$Source,
+            [Parameter(Mandatory)][string]$Destination,
+            [Parameter(Mandatory)][bool]$DestinationExists
+        )
+
+        $newBytes = [System.IO.File]::ReadAllBytes($Source)
+        $oldBytes = [byte[]]@()
+        if ($DestinationExists) { $oldBytes = [System.IO.File]::ReadAllBytes($Destination) }
+        $header = "--- $Destination`n+++ $Destination`n"
+        if (-not $DestinationExists -and $newBytes.Length -eq 0) {
+            return $header + 'new empty file' + "`n"
+        }
+
+        $strictUtf8 = [System.Text.UTF8Encoding]::new($false, $true)
+        try {
+            $oldText = $strictUtf8.GetString($oldBytes)
+            $newText = $strictUtf8.GetString($newBytes)
+        } catch {
+            return $header + 'binary content diff omitted' + "`n"
+        }
+
+        $oldHasFinalNewline = $oldText.EndsWith("`n")
+        $newHasFinalNewline = $newText.EndsWith("`n")
+        $oldLines = if ($oldText.Length -eq 0) { @() } else { @($oldText -split "\r\n|\n") }
+        $newLines = if ($newText.Length -eq 0) { @() } else { @($newText -split "\r\n|\n") }
+        if ($oldHasFinalNewline -and $oldLines.Count -gt 0) { $oldLines = @($oldLines[0..($oldLines.Count - 2)]) }
+        if ($newHasFinalNewline -and $newLines.Count -gt 0) { $newLines = @($newLines[0..($newLines.Count - 2)]) }
+
+        # Myers' algorithm keeps memory and work proportional to the edit distance.
+        $oldCount = $oldLines.Count
+        $newCount = $newLines.Count
+        $maximum = $oldCount + $newCount
+        $offset = $maximum + 1
+        [int[]]$vector = New-Object 'int[]' (2 * $maximum + 5)
+        $trace = [System.Collections.Generic.List[object]]::new()
+        :search for ($distance = 0; $distance -le $maximum; $distance++) {
+            for ($diagonal = -$distance; $diagonal -le $distance; $diagonal += 2) {
+                $x = if ($diagonal -eq -$distance -or ($diagonal -ne $distance -and $vector[$offset + $diagonal - 1] -lt $vector[$offset + $diagonal + 1])) {
+                    $vector[$offset + $diagonal + 1]
+                } else {
+                    $vector[$offset + $diagonal - 1] + 1
+                }
+                $y = $x - $diagonal
+                while ($x -lt $oldCount -and $y -lt $newCount -and $oldLines[$x] -ceq $newLines[$y]) {
+                    $x++
+                    $y++
+                }
+                $vector[$offset + $diagonal] = $x
+                if ($x -ge $oldCount -and $y -ge $newCount) {
+                    $trace.Add([int[]]$vector.Clone())
+                    break search
+                }
+            }
+            $trace.Add([int[]]$vector.Clone())
+        }
+
+        $operations = [System.Collections.Generic.List[object]]::new()
+        $x = $oldCount
+        $y = $newCount
+        for ($distance = $trace.Count - 1; $distance -gt 0; $distance--) {
+            [int[]]$previous = $trace[$distance - 1]
+            $diagonal = $x - $y
+            $previousDiagonal = if ($diagonal -eq -$distance -or ($diagonal -ne $distance -and $previous[$offset + $diagonal - 1] -lt $previous[$offset + $diagonal + 1])) {
+                $diagonal + 1
+            } else {
+                $diagonal - 1
+            }
+            $previousX = $previous[$offset + $previousDiagonal]
+            $previousY = $previousX - $previousDiagonal
+            while ($x -gt $previousX -and $y -gt $previousY) {
+                $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $x - 1; NewIndex = $y - 1 })
+                $x--
+                $y--
+            }
+            if ($x -eq $previousX) {
+                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $previousY })
+                $y--
+            } else {
+                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $previousX; NewIndex = -1 })
+                $x--
+            }
+        }
+        while ($x -gt 0 -and $y -gt 0) {
+            $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $x - 1; NewIndex = $y - 1 })
+            $x--
+            $y--
+        }
+        $operations.Reverse()
+
+        $changedIndexes = @(for ($index = 0; $index -lt $operations.Count; $index++) {
+            if ($operations[$index].Kind -ne ' ') { $index }
+        })
+        $builder = [System.Text.StringBuilder]::new()
+        $null = $builder.Append($header)
+        $change = 0
+        while ($change -lt $changedIndexes.Count) {
+            $firstChange = $changedIndexes[$change]
+            $lastChange = $firstChange
+            while ($change + 1 -lt $changedIndexes.Count -and $changedIndexes[$change + 1] - $lastChange -le 7) {
+                $change++
+                $lastChange = $changedIndexes[$change]
+            }
+            $start = [Math]::Max(0, $firstChange - 3)
+            $end = [Math]::Min($operations.Count - 1, $lastChange + 3)
+            $oldStart = 0
+            $newStart = 0
+            for ($index = 0; $index -lt $start; $index++) {
+                if ($operations[$index].Kind -ne '+') { $oldStart++ }
+                if ($operations[$index].Kind -ne '-') { $newStart++ }
+            }
+            $oldLength = 0
+            $newLength = 0
+            for ($index = $start; $index -le $end; $index++) {
+                if ($operations[$index].Kind -ne '+') { $oldLength++ }
+                if ($operations[$index].Kind -ne '-') { $newLength++ }
+            }
+            $oldCoordinate = if ($oldLength -eq 0) { $oldStart } else { $oldStart + 1 }
+            $newCoordinate = if ($newLength -eq 0) { $newStart } else { $newStart + 1 }
+            $null = $builder.Append("@@ -$oldCoordinate,$oldLength +$newCoordinate,$newLength @@`n")
+            for ($index = $start; $index -le $end; $index++) {
+                $operation = $operations[$index]
+                $line = if ($operation.Kind -eq '-') { $oldLines[$operation.OldIndex] } elseif ($operation.Kind -eq '+') { $newLines[$operation.NewIndex] } else { $oldLines[$operation.OldIndex] }
+                $null = $builder.Append($operation.Kind).Append($line).Append("`n")
+                if (($operation.OldIndex -ge 0 -and $operation.OldIndex -eq $oldCount - 1 -and -not $oldHasFinalNewline) -or ($operation.NewIndex -ge 0 -and $operation.NewIndex -eq $newCount - 1 -and -not $newHasFinalNewline)) {
+                    $null = $builder.Append('\ No newline at end of file').Append("`n")
+                }
+            }
+            $change++
+        }
+        $diff = $builder.ToString()
+        if ($utf8NoBom.GetByteCount($diff) -gt 65536) {
+            return $header + 'large text diff omitted' + "`n"
+        }
+        return $diff
+    }
+
     # Copies Source over Destination, backing Destination up first when its content would change.
     function Copy-FileIfChanged {
         [CmdletBinding(SupportsShouldProcess)]
@@ -265,15 +507,35 @@ function Install-AgentContent {
         if (-not $PSCmdlet.ShouldProcess($Destination, 'Write file')) {
             return
         }
-        $null = New-Item -ItemType Directory -Path (Split-Path -Path $Destination -Parent) -Force -ErrorAction Stop
-        if ($destinationExists) {
-            Copy-Item -LiteralPath $Destination -Destination "$Destination.bak.$($runState.Timestamp)" -ErrorAction Stop
+        $contentDiff = Get-ContentDiff -Source $Source -Destination $Destination -DestinationExists $destinationExists
+        if ($VerbosePreference -eq 'Continue') {
+            foreach ($diffLine in ($contentDiff.TrimEnd("`n") -split "`n")) {
+                if ($diffLine.StartsWith('-') -and -not $diffLine.StartsWith('---')) {
+                    Write-Host $diffLine -ForegroundColor Red
+                } elseif ($diffLine.StartsWith('+') -and -not $diffLine.StartsWith('+++')) {
+                    Write-Host $diffLine -ForegroundColor Green
+                } else {
+                    Write-Host $diffLine
+                }
+            }
         }
-        Copy-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
-        if ($Destination -like '*.sh' -and $PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
-            chmod +x $Destination
+        try {
+            $null = New-Item -ItemType Directory -Path (Split-Path -Path $Destination -Parent) -Force -ErrorAction Stop
+            if ($destinationExists) {
+                Copy-Item -LiteralPath $Destination -Destination "$Destination.bak.$($runState.Timestamp)" -ErrorAction Stop
+            }
+            Copy-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+            if ($Destination -like '*.sh' -and $PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
+                chmod +x $Destination
+            }
+        } catch {
+            Write-RunLog -Text "error operation=write path=$Destination message=$($_.Exception.Message)`n"
+            throw
         }
         $runState.FilesWritten++
+        $changeKind = if ($destinationExists) { 'changed' } else { 'new' }
+        $backupRecord = if ($destinationExists) { " backup=$Destination.bak.$($runState.Timestamp)" } else { '' }
+        Write-RunLog -Text "file destination=$Destination change=$changeKind$backupRecord`n$contentDiff"
     }
 
     # shortcut: Get-ChildItem -Recurse does not follow directory symlinks in Windows PowerShell 5.1; upgrade if a source tree ever contains one.
@@ -392,12 +654,15 @@ function Install-AgentContent {
         $writtenBefore = $runState.FilesWritten
         $status = 'Failed'
         $message = ''
+        Write-RunLog -Text "source start name=$Name`n"
         try {
             $null = & $Fetch $stagingPath
             Copy-FileTree -SourceDirectory $stagingPath -DestinationDirectory $agentsPath
             $status = if ($WhatIfPreference) { 'WhatIf' } else { 'Installed' }
+            Write-RunLog -Text "source success name=$Name`n"
         } catch {
             $message = $_.Exception.Message
+            Write-RunLog -Text "source failure name=$Name error=$message`nerror operation=source path=$stagingPath message=$message`n"
             $errorRecord = [System.Management.Automation.ErrorRecord]::new(
                 $_.Exception,
                 'SourceInstallFailed',
@@ -419,7 +684,8 @@ function Install-AgentContent {
     $ownBaseUri = 'https://raw.githubusercontent.com/jakehildreth/jakehildreth/HEAD'
     $awesomeBaseUri = 'https://raw.githubusercontent.com/github/awesome-copilot/HEAD'
 
-    Install-Source -Name 'jakehildreth: instructions, hooks, skills' -Fetch {
+    $sourceResults = @()
+    $sourceResults += Install-Source -Name 'jakehildreth: instructions, hooks, skills' -Fetch {
         param($StagingPath)
         Save-InstructionFile -Uri "$ownBaseUri/.github/copilot-instructions.md" -Path (Join-Path -Path $StagingPath -ChildPath 'instructions/personal.md')
         foreach ($hookFile in 'no-ai-attribution.json', 'no-ai-attribution.sh', 'no-ai-attribution.ps1', 'no-squash-merge.json', 'no-squash-merge.sh', 'no-squash-merge.ps1') {
@@ -433,7 +699,7 @@ function Install-AgentContent {
         }
     }
 
-    Install-Source -Name 'awesome-copilot: instructions, agents, skills' -Fetch {
+    $sourceResults += Install-Source -Name 'awesome-copilot: instructions, agents, skills' -Fetch {
         param($StagingPath)
         Save-InstructionFile -Uri "$awesomeBaseUri/instructions/powershell.instructions.md" -Path (Join-Path -Path $StagingPath -ChildPath 'instructions/powershell.md')
         Save-InstructionFile -Uri "$awesomeBaseUri/instructions/powershell-pester-6.instructions.md" -Path (Join-Path -Path $StagingPath -ChildPath 'instructions/pester.md')
@@ -446,7 +712,7 @@ function Install-AgentContent {
         }
     }
 
-    Install-Source -Name 'mattpocock/skills' -Fetch {
+    $sourceResults += Install-Source -Name 'mattpocock/skills' -Fetch {
         param($StagingPath)
         Save-RepositoryFile -Repository 'mattpocock/skills' -DestinationDirectory (Join-Path -Path $StagingPath -ChildPath 'skills') -Select {
             param($RepositoryPath)
@@ -456,7 +722,7 @@ function Install-AgentContent {
         }
     }
 
-    Install-Source -Name 'DietrichGebert/ponytail' -Fetch {
+    $sourceResults += Install-Source -Name 'DietrichGebert/ponytail' -Fetch {
         param($StagingPath)
         Save-RepositoryFile -Repository 'DietrichGebert/ponytail' -DestinationDirectory (Join-Path -Path $StagingPath -ChildPath 'skills') -Select {
             param($RepositoryPath)
@@ -529,6 +795,7 @@ function Install-AgentContent {
         $distributeStatus = if ($WhatIfPreference) { 'WhatIf' } else { 'Installed' }
     } catch {
         $distributeMessage = $_.Exception.Message
+        Write-RunLog -Text "error operation=distribute path=$HOME message=$distributeMessage`n"
         $errorRecord = [System.Management.Automation.ErrorRecord]::new(
             $_.Exception,
             'DistributeFailed',
@@ -537,12 +804,16 @@ function Install-AgentContent {
         )
         $PSCmdlet.WriteError($errorRecord)
     }
-    [pscustomobject]@{
+    $distributeResult = [pscustomobject]@{
         Source       = 'Harness directories and AGENTS.md'
         Status       = $distributeStatus
         FilesWritten = $runState.FilesWritten - $distributeWrittenBefore
         Message      = $distributeMessage
     }
+    $sourceResults
+    $distributeResult
+    $finalStatus = if (@($sourceResults + $distributeResult | Where-Object Status -EQ 'Failed').Count -gt 0) { 'Failed' } else { 'Succeeded' }
+    Write-RunLog -Text ("end={0}`nstatus={1}`nfiles-written={2}`nlogging-warnings={3}`n--- gai run end ---`n" -f [DateTime]::UtcNow.ToString('o'), $finalStatus, $runState.FilesWritten, $runState.LoggingWarnings)
     Write-Verbose -Message "Replaced files are kept as *.bak.$($runState.Timestamp)"
 }
 

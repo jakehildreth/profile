@@ -60,6 +60,31 @@ fish>
 - `Install-AgentContent` / `gai` — installs global user-level agent content: fetches instructions, agents, skills, and Copilot CLI hooks from upstream into `~/.agents/` and copies them into each agent harness directory that already exists (`~/.claude`, `~/.omp/agent`, `~/.copilot`). Instructions are also written into a managed block in `~/AGENTS.md` (and each harness's own `AGENTS.md`/`CLAUDE.md`). Each source is applied independently; changed files are backed up as `*.bak.<timestamp>`. Needs `curl` and `jq` in bash/zsh/fish.
 - `New-Function` — scaffolds a new PowerShell function file with comment-based help
 
+### Detailed agent-content updates and run logs
+
+PowerShell's normal `gai` update remains concise. Use common `-Verbose` to show each unified diff before its write and print the run-log path:
+
+```powershell
+gai -Verbose
+```
+
+Every normal write run appends changed-file diffs, backups, source outcomes, errors, and run metadata to one continuous `gai.log`. Unchanged files are omitted. Logs are retained until you delete them manually. The log is private to the current user and is stored at:
+
+- macOS/Linux: `$XDG_STATE_HOME/gai/gai.log` when `XDG_STATE_HOME` is a non-empty absolute path; otherwise `~/.local/state/gai/gai.log`
+- Windows: `$env:LOCALAPPDATA\gai\gai.log` when `LOCALAPPDATA` is a non-empty absolute path; otherwise `~\AppData\Local\gai\gai.log`
+
+Print an existing log path without downloading or updating content:
+
+```powershell
+gai -LogPath
+```
+
+The command fails if the log does not exist and never creates the state directory. Use the path with native file, search, selection, and diff tools to inspect and compare runs.
+
+**Sensitive content:** verbose output and run logs can contain old and new file content. Review this exposure before enabling detailed output or sharing a log. Binary content and text diffs larger than 64 KiB are omitted.
+
+PowerShell `gai -WhatIf` remains a non-mutating dry run outside temporary staging. It does not create or change destination content, backups, or the run log.
+
 ### Auto-Update
 
 On each interactive session, the profile fetches the latest version. Behavior is controlled by an optional header line in your rc file:
