@@ -16,7 +16,8 @@ cp $root/tests/fixtures/cat $bin/cat
 cp $root/tests/fixtures/diff $bin/diff
 cp $root/tests/fixtures/mktemp $bin/mktemp
 cp $root/tests/fixtures/mkdir $bin/mkdir
-chmod +x $bin/curl $bin/cp $bin/chmod $bin/cat $bin/diff $bin/mktemp $bin/mkdir
+cp $root/tests/fixtures/tail $bin/tail
+chmod +x $bin/curl $bin/cp $bin/chmod $bin/cat $bin/diff $bin/mktemp $bin/mkdir $bin/tail
 
 function check
     set tests (math $tests + 1)
@@ -66,7 +67,7 @@ function isolated_env
     set -q GAI_TEST_XDG; and set xdg $GAI_TEST_XDG
     set -l write_target $target/.agents/instructions/personal.md
     set -q GAI_TEST_WRITE_TARGET; and set write_target $GAI_TEST_WRITE_TARGET
-    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg XDG_CONFIG_HOME=$target/.config XDG_DATA_HOME=$target/.local/share PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF" GAI_TEST_FAIL_MKDIR="$GAI_TEST_FAIL_MKDIR"
+    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg XDG_CONFIG_HOME=$target/.config XDG_DATA_HOME=$target/.local/share PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF" GAI_TEST_FAIL_MKDIR="$GAI_TEST_FAIL_MKDIR" GAI_TEST_FAIL_TAIL="$GAI_TEST_FAIL_TAIL" GAI_TEST_TAIL_STATE=$target/tail-state GAI_TEST_FAIL_CAT_WRITE="$GAI_TEST_FAIL_CAT_WRITE" GAI_TEST_FAIL_EMPTY_WRITE="$GAI_TEST_FAIL_EMPTY_WRITE" GAI_TEST_FAIL_SOURCE_MKTEMP="$GAI_TEST_FAIL_SOURCE_MKTEMP"
 end
 
 function run_gai
@@ -75,6 +76,10 @@ function run_gai
     isolated_env $run_home
     env $test_env $fish_exe -c 'source $GAI_PROFILE; gai $argv' -- $argv >$run_home/stdout 2>$run_home/stderr
     set -g run_status $status
+end
+
+function latest_temp_file
+    awk -F '\t' '$1 == "" {path=$2} END {print path}' $argv[1]/mktemp.log
 end
 
 function payload_for
@@ -235,6 +240,15 @@ run_gai $home --verbose
 check (string match -q '*+personal from empty*' -- (cat $home/stdout); echo $status) 'empty to text uses unified diff'
 
 new_home
+fixture jakehildreth/jakehildreth/.github/copilot-instructions.md ''
+printf 'stdin-sentinel\n' > $home/stdin
+isolated_env $home
+env $test_env $fish_exe -c 'source $GAI_PROFILE; gai; set rc $status; read -l leftover; printf "leftover:%s\\n" $leftover; exit $rc' <$home/stdin >$home/stdout 2>$home/stderr
+check (test $status -eq 0; echo $status) 'empty download succeeds with redirected stdin'
+check (string match -q '*leftover:stdin-sentinel*' -- (cat $home/stdout); echo $status) 'empty frontmatter does not consume redirected stdin'
+check (test ! -s $home/.agents/instructions/personal.md; echo $status) 'redirected-stdin empty download installs empty bytes'
+
+new_home
 run_gai $home
 fixture jakehildreth/jakehildreth/.github/copilot-instructions.md ''
 run_gai $home --verbose
@@ -368,9 +382,12 @@ check (string match -q "*file: $home/AGENTS.md*" -- (cat $home/state/gai/gai.log
 check (string match -q '*status: failure*' -- (cat $home/state/gai/gai.log); echo $status) 'partial failure logs final failure'
 check (string match -q '*error: download https://api.github.com/repos/mattpocock/skills/*' -- (cat $home/state/gai/gai.log); echo $status) 'download failure logs actual URL'
 check (string match -q '*error: download * /*' -- (cat $home/state/gai/gai.log); echo $status) 'download failure logs staging path'
-set -l download_error (string match -r '^error: download .*mattpocock.*$' <$home/state/gai/gai.log)
-set -l failed_stage (string split ' ' -- $download_error)[-1]
-check (test -n "$failed_stage" -a ! -e "$failed_stage"; echo $status) 'failed source staging is discarded'
+set -l source_stages (awk -F '\t' '$1 == "-d" {print $2}' $home/mktemp.log)
+set -l stages_removed 1
+for stage in $source_stages
+    test ! -e $stage; or set stages_removed 0
+end
+check (test (count $source_stages) -eq 4 -a $stages_removed -eq 1; echo $status) 'all real source staging directories are discarded'
 check_run_metadata $home/state/gai/gai.log failure 20
 
 new_home
@@ -379,6 +396,38 @@ run_gai $home
 set -e GAI_TEST_FAIL_MKDIR
 check (test $run_status -eq 1; echo $status) 'staging mkdir failure returns failure'
 check (string match -q '*error: staging-mkdir */instructions*' -- (cat $home/state/gai/gai.log); echo $status) 'staging mkdir failure logs destination path'
+
+new_home
+set -g GAI_TEST_FAIL_SOURCE_MKTEMP 1
+run_gai $home
+set -e GAI_TEST_FAIL_SOURCE_MKTEMP
+check (test $run_status -eq 1; echo $status) 'source staging allocation failure returns failure'
+check (string match -q '*source-start: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'source starts before staging allocation'
+check (string match -q '*error: staging-directory jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'source staging allocation failure logs operation'
+check (string match -q '*source-failure: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'source staging allocation failure has terminal outcome'
+
+new_home
+set -g GAI_TEST_FAIL_TAIL 1
+run_gai $home
+set -e GAI_TEST_FAIL_TAIL
+check (test $run_status -eq 1; echo $status) 'tail staging-write failure returns failure'
+check (string match -q '*error: staging-write */instructions/personal.md*' -- (cat $home/state/gai/gai.log); echo $status) 'tail staging-write failure logs destination'
+
+new_home
+fixture jakehildreth/jakehildreth/.github/copilot-instructions.md '---\n'
+set -g GAI_TEST_FAIL_EMPTY_WRITE 1
+run_gai $home
+set -e GAI_TEST_FAIL_EMPTY_WRITE
+check (test $run_status -eq 1; echo $status) 'empty staging-file creation failure returns failure'
+check (string match -q '*error: staging-write */instructions/personal.md*' -- (cat $home/state/gai/gai.log); echo $status) 'staging-file creation failure logs destination'
+
+new_home
+fixture jakehildreth/jakehildreth/.github/copilot-instructions.md ''
+set -g GAI_TEST_FAIL_CAT_WRITE 1
+run_gai $home
+set -e GAI_TEST_FAIL_CAT_WRITE
+check (test $run_status -eq 1; echo $status) 'cat staging-write failure returns failure'
+check (string match -q '*error: staging-write */instructions/personal.md*' -- (cat $home/state/gai/gai.log); echo $status) 'cat staging-write failure logs destination'
 
 new_home
 fixture mattpocock/skills/tree.json '{not-json}\n'
@@ -461,6 +510,17 @@ set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
 check (test $run_status -eq 1; echo $status) 'AGENTS distribution failure returns failure'
 check (string match -q "*error: write $home/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'AGENTS distribution failure logs path'
 check (string match -q '*status: failure*' -- (cat $home/state/gai/gai.log); echo $status) 'AGENTS distribution failure sets final status'
+check (test ! -e (latest_temp_file $home); echo $status) 'AGENTS failure removes distribution body temp file'
+
+new_home
+mkdir -p $home/.claude
+set -g GAI_TEST_FAIL_WRITE 1
+set -g GAI_TEST_WRITE_TARGET $home/.claude/CLAUDE.md
+run_gai $home
+set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
+check (test $run_status -eq 1; echo $status) 'CLAUDE distribution failure returns failure'
+check (string match -q "*error: write $home/.claude/CLAUDE.md*" -- (cat $home/state/gai/gai.log); echo $status) 'CLAUDE distribution failure logs path'
+check (test ! -e (latest_temp_file $home); echo $status) 'CLAUDE failure removes distribution body temp file'
 
 new_home
 mkdir -p $home/.omp/agent
@@ -470,6 +530,7 @@ run_gai $home
 set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
 check (test $run_status -eq 1; echo $status) 'OMP distribution failure returns failure'
 check (string match -q "*error: write $home/.omp/agent/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'OMP distribution failure logs path'
+check (test ! -e (latest_temp_file $home); echo $status) 'OMP failure removes distribution body temp file'
 
 new_home
 mkdir -p $home/.copilot

@@ -1,5 +1,5 @@
 # configdotfish
-# Version 2026.12.191315
+# Version 2026.12.191344
 # https://github.com/jakehildreth/profile/profiles/configdotfish
 
 #region Self-Update
@@ -123,19 +123,25 @@ function __gai_instr
         return 1
     end
     set -l first (head -n 1 $tmp)
-    if string match -qr '^---[[:space:]]*$' -- $first
+    set -l rc 0
+    if string match -qr '^---[[:space:]]*$' -- "$first"
         set -l closing (tail -n +2 $tmp | LC_ALL=C grep -n -m 1 '^---[[:space:]]*$' | cut -d: -f1)
         if test -n "$closing"
             set -l start (math $closing + 2)
             tail -n +$start $tmp > $argv[2]
+            set rc $status
         else
             : > $argv[2]
+            set rc $status
         end
     else
         cat $tmp > $argv[2]
+        set rc $status
     end
-    set -l rc $status
     rm -f $tmp
+    if test $rc -ne 0
+        __gai_log "error: staging-write $argv[2]"
+    end
     return $rc
 end
 
@@ -408,9 +414,15 @@ end
 
 # Fetch a source into a temp dir; write it to ~/.agents only if every fetch worked.
 function __gai_run
-    set -l stage (mktemp -d); or return 1
     set -l rc 0
     __gai_log "source-start: $argv[1]"
+    set -l stage (mktemp -d)
+    if test $status -ne 0
+        __gai_log "error: staging-directory $argv[1]"
+        __gai_log "source-failure: $argv[1]"
+        printf '[x] %s staging allocation failed; skipped\n' $argv[1] >&2
+        return 1
+    end
     if $argv[2] $stage
         __gai_log "source-success: $argv[1]"
         if __gai_copytree $stage $HOME/.agents
@@ -453,18 +465,27 @@ function __gai_distribute
             end >> $body
         end
     end
-    __gai_block $HOME/AGENTS.md $body; or return 1
+    __gai_block $HOME/AGENTS.md $body; or begin
+        rm -f $body
+        return 1
+    end
     if test -d $HOME/.claude
         set -l same 0
         if test -e $HOME/.claude/CLAUDE.md; and test (path resolve $HOME/.claude/CLAUDE.md) = (path resolve $HOME/AGENTS.md)
             set same 1
         end
         if test $same -eq 0
-            __gai_block $HOME/.claude/CLAUDE.md $body; or return 1
+            __gai_block $HOME/.claude/CLAUDE.md $body; or begin
+                rm -f $body
+                return 1
+            end
         end
     end
     if test -d $HOME/.omp/agent
-        __gai_block $HOME/.omp/agent/AGENTS.md $body; or return 1
+        __gai_block $HOME/.omp/agent/AGENTS.md $body; or begin
+            rm -f $body
+            return 1
+        end
     end
     rm -f $body
 

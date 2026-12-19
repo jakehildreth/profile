@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_CAT_WRITE:-}" = 1 && test "${1:0:1}" != -; then
+    exit 1
+fi
 if test "${GAI_TEST_FAIL_APPEND:-}" = 1 && test ! -e "$GAI_TEST_APPEND_MARKER" && test $# -eq 1; then
     IFS= read -r first < "$1" || true
     case "$first" in
