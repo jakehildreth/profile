@@ -32,6 +32,11 @@ assert_not_contains() {
     ! grep -Fq -- "$text" "$file" || fail "$message"
 }
 
+assert_line() {
+    local file="$1" text="$2" message="$3"
+    grep -Fxq -- "$text" "$file" || fail "$message"
+}
+
 make_fixture_curl() {
     local relative
     local -a files
@@ -236,7 +241,9 @@ test_binary_and_invalid_utf8_are_omitted() {
     gai --verbose > "$HOME/out" 2> "$HOME/err"
     assert_equal 0 $? 'binary update succeeds'
     assert_contains "$HOME/out" 'binary content diff omitted' 'binary preview uses omission marker'
+    assert_line "$HOME/out" 'kind=changed' 'binary preview includes change kind'
     assert_contains "$HOME/state/gai/gai.log" 'binary content diff omitted' 'binary log uses omission marker'
+    assert_line "$HOME/state/gai/gai.log" 'kind=changed' 'binary log includes change kind'
     assert_not_contains "$HOME/out" '+binary' 'binary content bytes are not printed'
     cmp -s "$fixture" "$HOME/.agents/hooks/no-ai-attribution.json" || fail 'binary source bytes are preserved'
 }
@@ -250,7 +257,9 @@ test_large_text_diff_is_omitted() {
     gai --verbose > "$HOME/out" 2> "$HOME/err"
     assert_equal 0 $? 'large text update succeeds'
     assert_contains "$HOME/out" 'large text diff omitted' 'large preview uses omission marker'
+    assert_line "$HOME/out" 'kind=changed' 'large preview includes change kind'
     assert_contains "$HOME/state/gai/gai.log" 'large text diff omitted' 'large log uses omission marker'
+    assert_line "$HOME/state/gai/gai.log" 'kind=changed' 'large log includes change kind'
     assert_not_contains "$HOME/out" '@@' 'large diff emits no partial hunks'
     cmp -s "$fixture" "$HOME/.agents/hooks/no-ai-attribution.json" || fail 'large text source bytes are preserved'
 }
@@ -290,6 +299,7 @@ test_partial_source_failure_continues_and_logs() {
     assert_file_absent "$HOME/.agents/instructions/powershell.md" 'failed source is not distributed'
     local log="$HOME/state/gai/gai.log"
     assert_contains "$log" '[source] failure name=awesome-copilot' 'source failure is logged'
+    assert_contains "$log" '[error] operation=download path=https://raw.githubusercontent.com/github/awesome-copilot/HEAD/instructions/powershell-pester-6.instructions.md' 'download error records actual failing URL'
     assert_contains "$log" '[source] success name=mattpocock/skills' 'later source success is logged'
     assert_contains "$log" 'status=failure' 'partial success has failure final status'
     assert_contains "$log" 'files-written=' 'partial success records resulting writes'
@@ -297,6 +307,23 @@ test_partial_source_failure_continues_and_logs() {
     while IFS= read -r downloaded; do
         assert_file_absent "$downloaded" 'source staging is discarded'
     done < "$HOME/curl.paths"
+}
+
+test_staging_failure_records_terminal_source_outcome() {
+    make_sandbox
+    make_fixture_curl
+    mktemp() {
+        if [[ "$1" == '-d' ]]; then
+            return 1
+        fi
+        command mktemp "$@"
+    }
+    gai > "$HOME/out" 2> "$HOME/err"
+    local rc=$?
+    unfunction mktemp
+    assert_equal 1 "$rc" 'staging initialization failure returns failure'
+    assert_contains "$HOME/state/gai/gai.log" '[source] failure name=jakehildreth: instructions, hooks, skills' 'staging failure records source failure'
+    assert_contains "$HOME/state/gai/gai.log" '[error] operation=stage path=' 'staging failure records operation error'
 }
 
 test_write_failure_is_logged_and_update_continues() {
@@ -322,12 +349,13 @@ test_write_failure_is_logged_and_update_continues() {
 test_terminal_stdout_uses_diff_colors() {
     make_sandbox
     make_fixture_curl
+    printf -- '-- old\n' > "$HOME/fixtures/.github/copilot-instructions.md"
     gai > /dev/null 2> /dev/null
-    printf 'personal v2\n' > "$HOME/fixtures/.github/copilot-instructions.md"
+    printf -- '++ new\n' > "$HOME/fixtures/.github/copilot-instructions.md"
     script -q /dev/null zsh -c 'bindkey() { :; }; source "$1" 2>/dev/null; unfunction bindkey; gai --verbose' _ "$ROOT/profiles/dotzshrc" > "$HOME/out" 2> "$HOME/err"
     assert_equal 0 $? 'terminal verbose update succeeds'
-    grep -Fq $'\e\[31m-personal v1' "$HOME/out" || fail 'terminal removed lines are red'
-    grep -Fq $'\e\[32m+personal v2' "$HOME/out" || fail 'terminal added lines are green'
+    grep -Fq $'\e\[31m--- old' "$HOME/out" || fail 'header-like removed content stays red'
+    grep -Fq $'\e\[32m+++ new' "$HOME/out" || fail 'header-like added content stays green'
     assert_not_contains "$HOME/state/gai/gai.log" $'\e[' 'terminal colors never reach log'
 }
 
@@ -435,6 +463,7 @@ run_test test_large_text_diff_is_omitted
 run_test test_managed_markdown_diff_includes_user_context
 run_test test_home_fallback_log_location
 run_test test_partial_source_failure_continues_and_logs
+run_test test_staging_failure_records_terminal_source_outcome
 run_test test_write_failure_is_logged_and_update_continues
 run_test test_terminal_stdout_uses_diff_colors
 run_test test_privacy_failure_warns_and_writes_continue

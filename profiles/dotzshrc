@@ -1,5 +1,5 @@
 # dotzshrc
-# Version 2026.12.191213
+# Version 2026.12.191227
 # https://github.com/jakehildreth/profile/profiles/dotzshrc
 
 #region Self-Update
@@ -112,7 +112,12 @@ get_ip_address() {
 }
 
 # gai — install Jake's global agent instructions, agents, skills, and hooks
-__gai_fetch() { curl -fsSL --connect-timeout 10 --create-dirs -o "$2" "$1"; }
+__gai_fetch() {
+    curl -fsSL --connect-timeout 10 --create-dirs -o "$2" "$1"
+    local rc=$?
+    (( rc == 0 )) || __gai_log "[error] operation=download path=$1"
+    return $rc
+}
 
 # Fetch an instruction file and strip its YAML frontmatter.
 __gai_instr() {
@@ -177,7 +182,8 @@ __gai_block() {
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 __gai_fetch_listed() {
     local repo="$1" filter="$2" dest="$3" tree list src rel
-    tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1")" || return 1
+    local url="https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"
+    tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "$url")" || { __gai_log "[error] operation=download path=$url"; return 1; }
     [[ "$(printf '%s' "$tree" | jq -r '.truncated')" == false ]] || return 1
     list="$(printf '%s' "$tree" | jq -r "$filter")" || return 1
     [[ -n "$list" ]] || return 1
@@ -220,13 +226,12 @@ __gai_src_ponytail() {
 __gai_run() {
     local stage rc=0
     __gai_log "[source] start name=$1"
-    stage="$(mktemp -d)" || { __gai_log "[error] operation=stage path=$1"; return 1; }
+    stage="$(mktemp -d)" || { __gai_log "[source] failure name=$1"; __gai_log "[error] operation=stage path=$HOME/.agents"; return 1; }
     if "$2" "$stage" && __gai_copytree "$stage" "$HOME/.agents"; then
         __gai_log "[source] success name=$1"
         printf '[+] %s\n' "$1"
     else
         __gai_log "[source] failure name=$1"
-        __gai_log "[error] operation=source path=$1"
         printf '[x] %s failed; skipped\n' "$1" >&2
         rc=1
     fi
@@ -313,13 +318,13 @@ __gai_make_diff() {
     old="$tmp/old"
     new="$tmp/new"
     if [[ -e "$dst" ]]; then
-        __gai_is_text "$dst" || { printf -- '--- %s\n+++ %s\nbinary content diff omitted\n' "$dst" "$dst" > "$__GAI_DIFF_FILE"; return 0; }
+        __gai_is_text "$dst" || { printf -- '--- %s\n+++ %s\nkind=%s\nbinary content diff omitted\n' "$dst" "$dst" "$kind" > "$__GAI_DIFF_FILE"; return 0; }
         sed -e $'1s/^\xEF\xBB\xBF//' -e $'s/\r$//' "$dst" > "$old"
     else
         : > "$old"
     fi
     if ! __gai_is_text "$src"; then
-        printf -- '--- %s\n+++ %s\nbinary content diff omitted\n' "$dst" "$dst" > "$__GAI_DIFF_FILE"
+        printf -- '--- %s\n+++ %s\nkind=%s\nbinary content diff omitted\n' "$dst" "$dst" "$kind" > "$__GAI_DIFF_FILE"
         return 0
     fi
     sed -e $'1s/^\xEF\xBB\xBF//' -e $'s/\r$//' "$src" > "$new"
@@ -332,7 +337,7 @@ __gai_make_diff() {
     (( rc <= 1 )) || { rm -rf "$tmp"; return 1; }
     size="$(wc -c < "$__GAI_DIFF_FILE")"
     if (( size > 65536 )); then
-        printf -- '--- %s\n+++ %s\nlarge text diff omitted\n' "$dst" "$dst" > "$__GAI_DIFF_FILE"
+        printf -- '--- %s\n+++ %s\nkind=%s\nlarge text diff omitted\n' "$dst" "$dst" "$kind" > "$__GAI_DIFF_FILE"
     fi
     return 0
 }
@@ -340,10 +345,14 @@ __gai_make_diff() {
 __gai_preview() {
     (( __GAI_VERBOSE )) || return 0
     local line
+    local line_number=0
     while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ -t 1 && "$line" == -* && "$line" != '--- '* ]]; then
+        line_number=$((line_number + 1))
+        if (( line_number <= 2 )); then
+            printf '%s\n' "$line"
+        elif [[ -t 1 && "$line" == -* ]]; then
             printf '\033[31m%s\033[0m\n' "$line"
-        elif [[ -t 1 && "$line" == +* && "$line" != '+++'* ]]; then
+        elif [[ -t 1 && "$line" == +* ]]; then
             printf '\033[32m%s\033[0m\n' "$line"
         else
             printf '%s\n' "$line"
