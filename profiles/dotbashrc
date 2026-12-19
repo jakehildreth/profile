@@ -1,5 +1,5 @@
 # dotbashrc
-# Version 2026.12.191244
+# Version 2026.12.191300
 # https://github.com/jakehildreth/profile/profiles/dotbashrc
 
 #region Self-Update
@@ -108,10 +108,13 @@ __gai_instr() {
     local tmp
     tmp="$(mktemp)" || return 1
     __gai_fetch "$1" "$tmp" || { rm -f "$tmp"; return 1; }
-    mkdir -p "$(dirname "$2")" && awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' "$tmp" > "$2"
-    local rc=$?
+    mkdir -p "$(dirname "$2")" || { __gai_log "error operation=instruction-mkdir path=$2"; rm -f "$tmp"; return 1; }
+    awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' "$tmp" > "$2" || {
+        __gai_log "error operation=instruction path=$2"
+        rm -f "$tmp"
+        return 1
+    }
     rm -f "$tmp"
-    return $rc
 }
 
 __gai_log_warning() {
@@ -142,6 +145,11 @@ __gai_is_text() {
     od -An -v -tx1 "$1" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^0[0-8]$/ || $i ~ /^0[bcef]$/ || $i ~ /^1[0-9a-f]$/) exit 1 }'
 }
 
+__gai_diff_unavailable() {
+    __GAI_DIFF="path: $1"$'\n'"kind: $2"$'\n''diff unavailable'
+    __gai_log_warning "diff unavailable; continuing: $1"
+}
+
 # Build the canonical payload once so terminal presentation and log records agree.
 __gai_diff() {
     local src="$1" dst="$2" kind="$3" old size rc output
@@ -156,9 +164,9 @@ __gai_diff() {
     fi
     old="$dst"
     if [[ "$kind" == new ]]; then
-        old="$(mktemp)" || return 1
+        old="$(mktemp)" || { __gai_diff_unavailable "$dst" "$kind"; return 0; }
     fi
-    output="$(mktemp)" || { [[ "$kind" == new ]] && rm -f "$old"; return 1; }
+    output="$(mktemp)" || { [[ "$kind" == new ]] && rm -f "$old"; __gai_diff_unavailable "$dst" "$kind"; return 0; }
     diff -u --label "a/$dst" --label "b/$dst" "$old" "$src" > "$output"
     rc=$?
     size="$(wc -c < "$output" | tr -d ' ')"
@@ -166,8 +174,7 @@ __gai_diff() {
     rm -f "$output"
     [[ "$kind" == new ]] && rm -f "$old"
     if (( rc > 1 )); then
-        __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''diff unavailable'
-        __gai_log_warning "diff unavailable; continuing: $dst"
+        __gai_diff_unavailable "$dst" "$kind"
     elif (( size > 65536 )); then
         __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''large text diff omitted'
     fi
@@ -240,12 +247,13 @@ __gai_block() {
 
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 __gai_fetch_listed() {
-    local repo="$1" filter="$2" dest="$3" tree list src rel
+    local repo="$1" filter="$2" dest="$3" tree list src rel truncated
     local url="https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"
     tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "$url")" || { __gai_log "error operation=tree url=$url path=$repo"; return 1; }
-    [[ "$(printf '%s' "$tree" | jq -r '.truncated')" == false ]] || return 1
-    list="$(printf '%s' "$tree" | jq -r "$filter")" || return 1
-    [[ -n "$list" ]] || return 1
+    truncated="$(printf '%s' "$tree" | jq -r '.truncated')" || { __gai_log "error operation=parse path=$repo"; return 1; }
+    [[ "$truncated" == false ]] || { __gai_log "error operation=tree url=$url path=$repo reason=truncated"; return 1; }
+    list="$(printf '%s' "$tree" | jq -r "$filter")" || { __gai_log "error operation=parse path=$repo"; return 1; }
+    [[ -n "$list" ]] || { __gai_log "error operation=parse path=$repo reason=empty-list"; return 1; }
     while IFS=$'\t' read -r src rel; do
         __gai_fetch "https://raw.githubusercontent.com/$repo/HEAD/$src" "$dest/$rel" || return 1
     done <<< "$list"

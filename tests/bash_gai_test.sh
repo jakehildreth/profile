@@ -53,14 +53,17 @@ if [[ "$url" == *api.github.com* ]]; then
         *DietrichGebert/ponytail*) body='{"truncated":false,"tree":[{"type":"blob","path":"skills/ponytail/SKILL.md"}]}' ;;
         *) exit 1 ;;
     esac
+    if [[ "${TREE_MODE:-}" == truncated ]]; then body='{"truncated":true,"tree":[]}'; fi
     printf '%s\n' "$body"
     exit 0
 fi
 if [[ -n "${FAIL_URL_PATTERN:-}" && "$url" == *"$FAIL_URL_PATTERN"* ]]; then
     exit 22
 fi
-[[ -n "${DOWNLOAD_DELAY:-}" ]] && sleep "$DOWNLOAD_DELAY"
 [[ -n "$out" ]] || exit 1
+if [[ -n "${MKTEMP_FAIL_ON_URL:-}" && "$url" == *"$MKTEMP_FAIL_ON_URL"* ]]; then
+    : > "$MKTEMP_FAIL_MARKER"
+fi
 mkdir -p "$(dirname "$out")"
 if [[ -n "${FIXTURE_RAW_FILE:-}" && "$url" == *hooks/no-ai-attribution.json ]]; then
     cp "$FIXTURE_RAW_FILE" "$out"
@@ -288,6 +291,46 @@ unset FIXTURE_PERSONAL
 before_diff="${output%%'-personal fixture'*}"
 after_diff="${output#*'-personal fixture'}"
 [[ $status -eq 0 && "$before_diff" != *'[write] personal.md'* && "$after_diff" == *'[write] personal.md'* ]] && pass 'diff output precedes its corresponding write' || fail 'diff output precedes its corresponding write'
+
+# Early diff temporary-file failure still emits a canonical omission payload.
+new_case
+cat > "$CASE/bin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+[[ -n "${MKTEMP_FAIL_MARKER:-}" && -e "$MKTEMP_FAIL_MARKER" ]] && exit 1
+exec /usr/bin/mktemp "$@"
+STUB
+chmod +x "$CASE/bin/mktemp"
+MKTEMP_FAIL_MARKER="$CASE/fail-mktemp"
+MKTEMP_FAIL_ON_URL='writing-voice/SKILL.md'
+export MKTEMP_FAIL_MARKER MKTEMP_FAIL_ON_URL
+output="$(gai --verbose 2>"$CASE/stderr")"
+status=$?
+unset MKTEMP_FAIL_MARKER MKTEMP_FAIL_ON_URL
+[[ -f "$HOME/.agents/instructions/personal.md" && "$output" == *"path: $HOME/.agents/instructions/personal.md"* && "$output" == *'diff unavailable'* ]] && pass 'early diff setup failure preserves omission payload and writes' || fail 'early diff setup failure preserves omission payload and writes'
+
+# Source parsing and instruction transformation failures identify their operation/path.
+new_case
+TREE_MODE=truncated
+export TREE_MODE
+gai >/dev/null 2>"$CASE/stderr"
+unset TREE_MODE
+grep -Eq 'error operation=tree url=https://api.github.com/repos/.+ path=.+ reason=truncated' "$CASE/state/gai/gai.log" && pass 'truncated tree logs operation, API URL, and repository path' || fail 'truncated tree logs operation, API URL, and repository path'
+new_case
+cat > "$CASE/bin/jq" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x "$CASE/bin/jq"
+gai >/dev/null 2>"$CASE/stderr"
+grep -Eq 'error operation=parse path=jakehildreth/jakehildreth' "$CASE/state/gai/gai.log" && pass 'jq failure logs parse operation and repository path' || fail 'jq failure logs parse operation and repository path'
+new_case
+cat > "$CASE/bin/awk" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+chmod +x "$CASE/bin/awk"
+gai >/dev/null 2>"$CASE/stderr"
+grep -Eq 'error operation=instruction path=.+/instructions/personal.md' "$CASE/state/gai/gai.log" && pass 'instruction failure logs operation and destination path' || fail 'instruction failure logs operation and destination path'
 
 # Privacy enforcement failure disables appends but never content installation.
 new_case
