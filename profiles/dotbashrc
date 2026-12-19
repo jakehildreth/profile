@@ -1,5 +1,5 @@
 # dotbashrc
-# Version 2026.10.262227
+# Version 2026.12.191318
 # https://github.com/jakehildreth/profile/profiles/dotbashrc
 
 #region Self-Update
@@ -96,31 +96,127 @@ get_ip_address() {
 }
 
 # gai — install Jake's global agent instructions, agents, skills, and hooks
-__gai_fetch() { curl -fsSL --connect-timeout 10 --create-dirs -o "$2" "$1"; }
+__gai_fetch() {
+    curl -fsSL --connect-timeout 10 --create-dirs -o "$2" "$1" || {
+        __gai_log "error operation=download url=$1 path=$2"
+        return 1
+    }
+}
 
 # Fetch an instruction file and strip its YAML frontmatter.
 __gai_instr() {
     local tmp
     tmp="$(mktemp)" || return 1
     __gai_fetch "$1" "$tmp" || { rm -f "$tmp"; return 1; }
-    mkdir -p "$(dirname "$2")" && awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' "$tmp" > "$2"
-    local rc=$?
+    mkdir -p "$(dirname "$2")" || { __gai_log "error operation=instruction-mkdir path=$2"; rm -f "$tmp"; return 1; }
+    awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' "$tmp" > "$2" || {
+        __gai_log "error operation=instruction path=$2"
+        rm -f "$tmp"
+        return 1
+    }
     rm -f "$tmp"
-    return $rc
+    return 0
+}
+
+__gai_log_warning() {
+    __GAI_LOG_WARNINGS=$((__GAI_LOG_WARNINGS + 1))
+    printf '[!] gai: %s\n' "$1" >&2
+}
+
+__gai_log_init() {
+    __GAI_LOG="$(__gai_log_file)"
+    __GAI_LOG_OK=1
+    if ! mkdir -p "$(dirname "$__GAI_LOG")" || ! touch "$__GAI_LOG" || ! chmod 600 "$__GAI_LOG"; then
+        __gai_log_warning "private run log unavailable; logging disabled: $__GAI_LOG"
+        __GAI_LOG_OK=0
+    fi
+}
+
+__gai_log() {
+    (( __GAI_LOG_OK )) || return 0
+    if ! printf '%s\n' "$*" >> "$__GAI_LOG"; then
+        __gai_log_warning "run log append failed; logging disabled: $__GAI_LOG"
+        __GAI_LOG_OK=0
+    fi
+}
+
+__gai_is_text() {
+    iconv -f UTF-8 -t UTF-8 "$1" >/dev/null 2>&1 || return 1
+    # Native diff treats NUL and other control bytes as binary even when UTF-8 is valid.
+    od -An -v -tx1 "$1" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^0[0-8]$/ || $i ~ /^0[bcef]$/ || $i ~ /^1[0-9a-f]$/) exit 1 }'
+}
+
+__gai_diff_unavailable() {
+    __GAI_DIFF="path: $1"$'\n'"kind: $2"$'\n''diff unavailable'
+    __gai_log_warning "diff unavailable; continuing: $1"
+}
+
+# Build the canonical payload once so terminal presentation and log records agree.
+__gai_diff() {
+    local src="$1" dst="$2" kind="$3" old size rc output
+    __GAI_DIFF=''
+    if [[ "$kind" == new && ! -s "$src" ]]; then
+        __GAI_DIFF="path: $dst"$'\n'"kind: new"$'\n''new empty file'
+        return 0
+    fi
+    if ! __gai_is_text "$src" || { [[ -f "$dst" ]] && ! __gai_is_text "$dst"; }; then
+        __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''binary content diff omitted'
+        return 0
+    fi
+    old="$dst"
+    if [[ "$kind" == new ]]; then
+        old="$(mktemp)" || { __gai_diff_unavailable "$dst" "$kind"; return 0; }
+    fi
+    output="$(mktemp)" || { [[ "$kind" == new ]] && rm -f "$old"; __gai_diff_unavailable "$dst" "$kind"; return 0; }
+    diff -u --label "a/$dst" --label "b/$dst" "$old" "$src" > "$output"
+    rc=$?
+    size="$(wc -c < "$output" | tr -d ' ')"
+    __GAI_DIFF="$(cat "$output")"
+    rm -f "$output"
+    [[ "$kind" == new ]] && rm -f "$old"
+    if (( rc > 1 )); then
+        __gai_diff_unavailable "$dst" "$kind"
+    elif (( size > 65536 )); then
+        __GAI_DIFF="path: $dst"$'\n'"kind: $kind"$'\n''large text diff omitted'
+    fi
+    return 0
+}
+
+__gai_preview() {
+    local line
+    if [[ -t 1 ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                -*) printf '\033[31m%s\033[0m\n' "$line" ;;
+                +*) printf '\033[32m%s\033[0m\n' "$line" ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done <<< "$__GAI_DIFF"
+    else
+        printf '%s\n' "$__GAI_DIFF"
+    fi
 }
 
 # Copy src to dst; back dst up first when its content would change.
 __gai_put() {
-    local src="$1" dst="$2"
+    local src="$1" dst="$2" kind=new backup=''
     [[ "$src" -ef "$dst" ]] && return 0
-    mkdir -p "$(dirname "$dst")" || return 1
     if [[ -e "$dst" ]]; then
         cmp -s "$src" "$dst" && return 0
-        cp "$dst" "$dst.bak.$__GAI_TS" || return 1
+        kind=changed
+        backup="$dst.bak.$__GAI_TS"
     fi
-    cp "$src" "$dst" || return 1
+    __gai_diff "$src" "$dst" "$kind" || __gai_log_warning "diff unavailable; continuing: $dst"
+    (( __GAI_VERBOSE )) && __gai_preview
+    mkdir -p "$(dirname "$dst")" || { __gai_log "error operation=mkdir path=$(dirname "$dst")"; return 1; }
+    if [[ -n "$backup" ]]; then
+        cp "$dst" "$backup" || { __gai_log "error operation=backup path=$dst"; return 1; }
+    fi
+    cp "$src" "$dst" || { __gai_log "error operation=write path=$dst"; return 1; }
     [[ "$dst" == *.sh ]] && chmod +x "$dst"
     __GAI_CHANGED=$((__GAI_CHANGED + 1))
+    __gai_log "file path=$dst kind=$kind backup=${backup:-none}"
+    __gai_log "$__GAI_DIFF"
     return 0
 }
 
@@ -152,11 +248,13 @@ __gai_block() {
 
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 __gai_fetch_listed() {
-    local repo="$1" filter="$2" dest="$3" tree list src rel
-    tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1")" || return 1
-    [[ "$(printf '%s' "$tree" | jq -r '.truncated')" == false ]] || return 1
-    list="$(printf '%s' "$tree" | jq -r "$filter")" || return 1
-    [[ -n "$list" ]] || return 1
+    local repo="$1" filter="$2" dest="$3" tree list src rel truncated
+    local url="https://api.github.com/repos/$repo/git/trees/HEAD?recursive=1"
+    tree="$(curl -fsSL --connect-timeout 10 -H 'Accept: application/vnd.github+json' "$url")" || { __gai_log "error operation=tree url=$url path=$repo"; return 1; }
+    truncated="$(printf '%s' "$tree" | jq -r '.truncated')" || { __gai_log "error operation=parse path=$repo"; return 1; }
+    [[ "$truncated" == false ]] || { __gai_log "error operation=tree url=$url path=$repo reason=truncated"; return 1; }
+    list="$(printf '%s' "$tree" | jq -r "$filter")" || { __gai_log "error operation=parse path=$repo"; return 1; }
+    [[ -n "$list" ]] || { __gai_log "error operation=parse path=$repo reason=empty-list"; return 1; }
     while IFS=$'\t' read -r src rel; do
         __gai_fetch "https://raw.githubusercontent.com/$repo/HEAD/$src" "$dest/$rel" || return 1
     done <<< "$list"
@@ -195,11 +293,14 @@ __gai_src_ponytail() {
 # Fetch a source into a temp dir; write it to ~/.agents only if every fetch worked.
 __gai_run() {
     local stage rc=0
-    stage="$(mktemp -d)" || return 1
+    __gai_log "source-start name=$1"
+    stage="$(mktemp -d)" || { __gai_log "source-failure name=$1 error=staging"; return 1; }
     if "$2" "$stage" && __gai_copytree "$stage" "$HOME/.agents"; then
         printf '[+] %s\n' "$1"
+        __gai_log "source-success name=$1"
     else
         printf '[x] %s failed; skipped\n' "$1" >&2
+        __gai_log "source-failure name=$1"
         rc=1
     fi
     rm -rf "$stage"
@@ -243,18 +344,51 @@ __gai_distribute() {
     return 0
 }
 
+__gai_log_file() {
+    if [[ -n "${XDG_STATE_HOME:-}" && "$XDG_STATE_HOME" == /* ]]; then
+        printf '%s/gai/gai.log\n' "${XDG_STATE_HOME%/}"
+    else
+        printf '%s/.local/state/gai/gai.log\n' "$HOME"
+    fi
+}
+
 gai() {
-    local rc=0
+    local rc=0 verbose=0 log_path=0
+    while (( $# > 0 )); do
+        case "$1" in
+            --verbose) verbose=1 ;;
+            --log-path) log_path=1 ;;
+            *) printf '[x] gai: invalid argument: %s\n' "$1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    if (( log_path )); then
+        (( verbose == 0 )) || { printf '[x] gai: --log-path cannot be combined with --verbose\n' >&2; return 2; }
+        local log_file
+        log_file="$(__gai_log_file)"
+        [[ -f "$log_file" ]] || { printf '[x] gai: run log does not exist: %s\n' "$log_file" >&2; return 1; }
+        printf '%s\n' "$log_file"
+        return 0
+    fi
     command -v curl >/dev/null || { printf '[x] gai needs curl\n' >&2; return 1; }
     command -v jq >/dev/null || { printf '[x] gai needs jq (brew install jq / apt install jq)\n' >&2; return 1; }
     __GAI_TS="$(date +%Y%m%d%H%M%S)"
     __GAI_CHANGED=0
+    __GAI_VERBOSE=$verbose
+    __GAI_LOG_WARNINGS=0
+    __gai_log_init
+    (( verbose )) && printf '[i] run log: %s\n' "$__GAI_LOG"
+    __gai_log "run-start utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) shell=bash pid=$$"
     __gai_run 'jakehildreth: instructions, hooks, skills' __gai_src_own || rc=1
     __gai_run 'awesome-copilot: instructions, agents, skills' __gai_src_awesome || rc=1
     __gai_run 'mattpocock/skills' __gai_src_pocock || rc=1
     __gai_run 'DietrichGebert/ponytail' __gai_src_ponytail || rc=1
-    __gai_distribute || { printf '[x] distribute failed\n' >&2; rc=1; }
+    __gai_distribute || { printf '[x] distribute failed\n' >&2; __gai_log 'error operation=distribute path=none'; rc=1; }
     printf '[i] %s file(s) written; replaced files are kept as *.bak.%s\n' "$__GAI_CHANGED" "$__GAI_TS"
+    local status=success
+    (( rc )) && status=failure
+    __gai_log "run-end utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) status=$status files-written=$__GAI_CHANGED logging-warnings=$__GAI_LOG_WARNINGS"
+    (( __GAI_LOG_WARNINGS == 0 )) || printf '[!] gai: run-end logging-warnings=%s\n' "$__GAI_LOG_WARNINGS" >&2
     return $rc
 }
 
