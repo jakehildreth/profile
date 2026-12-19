@@ -67,7 +67,7 @@ function isolated_env
     set -q GAI_TEST_XDG; and set xdg $GAI_TEST_XDG
     set -l write_target $target/.agents/instructions/personal.md
     set -q GAI_TEST_WRITE_TARGET; and set write_target $GAI_TEST_WRITE_TARGET
-    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg XDG_CONFIG_HOME=$target/.config XDG_DATA_HOME=$target/.local/share PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF" GAI_TEST_FAIL_MKDIR="$GAI_TEST_FAIL_MKDIR" GAI_TEST_FAIL_TAIL="$GAI_TEST_FAIL_TAIL" GAI_TEST_TAIL_STATE=$target/tail-state GAI_TEST_FAIL_CAT_WRITE="$GAI_TEST_FAIL_CAT_WRITE" GAI_TEST_FAIL_EMPTY_WRITE="$GAI_TEST_FAIL_EMPTY_WRITE" GAI_TEST_FAIL_SOURCE_MKTEMP="$GAI_TEST_FAIL_SOURCE_MKTEMP"
+    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg XDG_CONFIG_HOME=$target/.config XDG_DATA_HOME=$target/.local/share PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF" GAI_TEST_FAIL_MKDIR="$GAI_TEST_FAIL_MKDIR" GAI_TEST_FAIL_TAIL="$GAI_TEST_FAIL_TAIL" GAI_TEST_FAIL_FIRST_TAIL="$GAI_TEST_FAIL_FIRST_TAIL" GAI_TEST_TAIL_STATE=$target/tail-state GAI_TEST_FAIL_CAT_WRITE="$GAI_TEST_FAIL_CAT_WRITE" GAI_TEST_FAIL_EMPTY_WRITE="$GAI_TEST_FAIL_EMPTY_WRITE" GAI_TEST_FAIL_SOURCE_MKTEMP="$GAI_TEST_FAIL_SOURCE_MKTEMP"
 end
 
 function run_gai
@@ -78,8 +78,12 @@ function run_gai
     set -g run_status $status
 end
 
-function latest_temp_file
-    awk -F '\t' '$1 == "" {path=$2} END {print path}' $argv[1]/mktemp.log
+function all_ordinary_temp_files_removed
+    set -l paths (awk -F '\t' '$1 == "" {print $2}' $argv[1]/mktemp.log)
+    test (count $paths) -gt 0; or return 1
+    for path in $paths
+        test ! -e $path; or return 1
+    end
 end
 
 function payload_for
@@ -414,6 +418,14 @@ check (test $run_status -eq 1; echo $status) 'tail staging-write failure returns
 check (string match -q '*error: staging-write */instructions/personal.md*' -- (cat $home/state/gai/gai.log); echo $status) 'tail staging-write failure logs destination'
 
 new_home
+set -g GAI_TEST_FAIL_FIRST_TAIL 1
+run_gai $home
+set -e GAI_TEST_FAIL_FIRST_TAIL
+check (test $run_status -eq 1; echo $status) 'frontmatter scan tail failure returns failure'
+check (string match -q '*error: frontmatter-scan */instructions/personal.md*' -- (cat $home/state/gai/gai.log); echo $status) 'frontmatter scan failure logs destination'
+check (string match -q '*source-failure: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'frontmatter scan failure fails its source'
+
+new_home
 fixture jakehildreth/jakehildreth/.github/copilot-instructions.md '---\n'
 set -g GAI_TEST_FAIL_EMPTY_WRITE 1
 run_gai $home
@@ -510,7 +522,7 @@ set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
 check (test $run_status -eq 1; echo $status) 'AGENTS distribution failure returns failure'
 check (string match -q "*error: write $home/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'AGENTS distribution failure logs path'
 check (string match -q '*status: failure*' -- (cat $home/state/gai/gai.log); echo $status) 'AGENTS distribution failure sets final status'
-check (test ! -e (latest_temp_file $home); echo $status) 'AGENTS failure removes distribution body temp file'
+check (all_ordinary_temp_files_removed $home; echo $status) 'AGENTS failure removes every ordinary temp file'
 
 new_home
 mkdir -p $home/.claude
@@ -520,7 +532,7 @@ run_gai $home
 set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
 check (test $run_status -eq 1; echo $status) 'CLAUDE distribution failure returns failure'
 check (string match -q "*error: write $home/.claude/CLAUDE.md*" -- (cat $home/state/gai/gai.log); echo $status) 'CLAUDE distribution failure logs path'
-check (test ! -e (latest_temp_file $home); echo $status) 'CLAUDE failure removes distribution body temp file'
+check (all_ordinary_temp_files_removed $home; echo $status) 'CLAUDE failure removes every ordinary temp file'
 
 new_home
 mkdir -p $home/.omp/agent
@@ -530,7 +542,7 @@ run_gai $home
 set -e GAI_TEST_FAIL_WRITE GAI_TEST_WRITE_TARGET
 check (test $run_status -eq 1; echo $status) 'OMP distribution failure returns failure'
 check (string match -q "*error: write $home/.omp/agent/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'OMP distribution failure logs path'
-check (test ! -e (latest_temp_file $home); echo $status) 'OMP failure removes distribution body temp file'
+check (all_ordinary_temp_files_removed $home; echo $status) 'OMP failure removes every ordinary temp file'
 
 new_home
 mkdir -p $home/.copilot

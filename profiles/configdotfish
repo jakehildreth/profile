@@ -1,5 +1,5 @@
 # configdotfish
-# Version 2026.12.191344
+# Version 2026.12.191408
 # https://github.com/jakehildreth/profile/profiles/configdotfish
 
 #region Self-Update
@@ -126,6 +126,12 @@ function __gai_instr
     set -l rc 0
     if string match -qr '^---[[:space:]]*$' -- "$first"
         set -l closing (tail -n +2 $tmp | LC_ALL=C grep -n -m 1 '^---[[:space:]]*$' | cut -d: -f1)
+        set -l scan_status $pipestatus
+        if test $scan_status[1] -ne 0; or test $scan_status[2] -gt 1; or test $scan_status[3] -ne 0
+            __gai_log "error: frontmatter-scan $argv[2]"
+            rm -f $tmp
+            return 1
+        end
         if test -n "$closing"
             set -l start (math $closing + 2)
             tail -n +$start $tmp > $argv[2]
