@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_MKDIR:-}" = 1; then
+    for last; do :; done
+    case "$last" in
+        */instructions)
+            exit 1
+            ;;
+    esac
+fi
+/bin/mkdir "$@"

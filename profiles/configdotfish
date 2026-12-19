@@ -1,5 +1,5 @@
 # configdotfish
-# Version 2026.12.191255
+# Version 2026.12.191315
 # https://github.com/jakehildreth/profile/profiles/configdotfish
 
 #region Self-Update
@@ -118,6 +118,7 @@ function __gai_instr
         return 1
     end
     mkdir -p (dirname $argv[2]); or begin
+        __gai_log "error: staging-mkdir $argv[2]"
         rm -f $tmp
         return 1
     end
@@ -232,6 +233,7 @@ function __gai_put
             test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
             return 1
         end
+        __gai_log "backup: $backup"
     end
     if test "$__GAI_VERBOSE" = 1
         printf 'file: %s\nchange-kind: %s\n' $dst $kind
@@ -249,7 +251,6 @@ function __gai_put
     string match -q '*.sh' -- $dst; and chmod +x $dst
     set -g __GAI_CHANGED (math $__GAI_CHANGED + 1)
     __gai_log "file: $dst" "change-kind: $kind"
-    test -n "$backup"; and __gai_log "backup: $backup"
     test $has_diff -eq 1; and __gai_log_file $__GAI_DIFF_FILE
     test $diff_failed -eq 1; and __gai_log 'diff unavailable'
     test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
@@ -305,12 +306,25 @@ function __gai_fetch_listed
         rm -f $tf
         return 1
     end
-    test (jq -r '.truncated' $tf) = false; or begin
+    set -l truncated (jq -r '.truncated' $tf)
+    set -l truncated_rc $status
+    if test $truncated_rc -ne 0
+        __gai_log "error: parse-json $url"
+        rm -f $tf
+        return 1
+    end
+    if test "$truncated" != false
+        __gai_log "error: truncated-tree $url"
         rm -f $tf
         return 1
     end
     set -l list (jq -r $filter $tf)
     set -l rc $status
+    if test $rc -ne 0
+        __gai_log "error: jq-filter $url"
+    else if test (count $list) -eq 0
+        __gai_log "error: empty-tree $url"
+    end
     rm -f $tf
     test $rc -eq 0; and test (count $list) -gt 0; or return 1
     for line in $list

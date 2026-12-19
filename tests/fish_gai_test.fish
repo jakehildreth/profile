@@ -15,7 +15,8 @@ cp $root/tests/fixtures/chmod $bin/chmod
 cp $root/tests/fixtures/cat $bin/cat
 cp $root/tests/fixtures/diff $bin/diff
 cp $root/tests/fixtures/mktemp $bin/mktemp
-chmod +x $bin/curl $bin/cp $bin/chmod $bin/cat $bin/diff $bin/mktemp
+cp $root/tests/fixtures/mkdir $bin/mkdir
+chmod +x $bin/curl $bin/cp $bin/chmod $bin/cat $bin/diff $bin/mktemp $bin/mkdir
 
 function check
     set tests (math $tests + 1)
@@ -65,7 +66,7 @@ function isolated_env
     set -q GAI_TEST_XDG; and set xdg $GAI_TEST_XDG
     set -l write_target $target/.agents/instructions/personal.md
     set -q GAI_TEST_WRITE_TARGET; and set write_target $GAI_TEST_WRITE_TARGET
-    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF"
+    set -g test_env HOME=$target TMPDIR=$target/tmp XDG_STATE_HOME=$xdg XDG_CONFIG_HOME=$target/.config XDG_DATA_HOME=$target/.local/share PATH=$test_path GAI_PROFILE=$root/profiles/configdotfish GAI_TEST_FIXTURES=$fixtures GAI_TEST_CURL_LOG=$target/curl.log GAI_TEST_MKTEMP_LOG=$target/mktemp.log GAI_TEST_FAIL_URL_PART="$GAI_TEST_FAIL_URL_PART" GAI_TEST_BARRIER_DIR="$GAI_TEST_BARRIER_DIR" GAI_TEST_TRACE_CP="$GAI_TEST_TRACE_CP" GAI_TEST_FAIL_WRITE="$GAI_TEST_FAIL_WRITE" GAI_TEST_WRITE_TARGET=$write_target GAI_TEST_FAIL_CHMOD="$GAI_TEST_FAIL_CHMOD" GAI_TEST_CHMOD_TARGET="$target/state/gai/gai.log" GAI_TEST_FAIL_APPEND="$GAI_TEST_FAIL_APPEND" GAI_TEST_APPEND_MARKER="$target/append-failed" GAI_TEST_FAIL_DIFF="$GAI_TEST_FAIL_DIFF" GAI_TEST_FAIL_MKDIR="$GAI_TEST_FAIL_MKDIR"
 end
 
 function run_gai
@@ -373,6 +374,25 @@ check (test -n "$failed_stage" -a ! -e "$failed_stage"; echo $status) 'failed so
 check_run_metadata $home/state/gai/gai.log failure 20
 
 new_home
+set -g GAI_TEST_FAIL_MKDIR 1
+run_gai $home
+set -e GAI_TEST_FAIL_MKDIR
+check (test $run_status -eq 1; echo $status) 'staging mkdir failure returns failure'
+check (string match -q '*error: staging-mkdir */instructions*' -- (cat $home/state/gai/gai.log); echo $status) 'staging mkdir failure logs destination path'
+
+new_home
+fixture mattpocock/skills/tree.json '{not-json}\n'
+run_gai $home
+check (test $run_status -eq 1; echo $status) 'malformed source JSON returns failure'
+check (string match -q '*error: parse-json https://api.github.com/repos/mattpocock/skills/*' -- (cat $home/state/gai/gai.log); echo $status) 'malformed JSON logs repository API path'
+
+new_home
+fixture mattpocock/skills/tree.json '{"truncated":false,"tree":null}\n'
+run_gai $home
+check (test $run_status -eq 1; echo $status) 'jq filter failure returns failure'
+check (string match -q '*error: jq-filter https://api.github.com/repos/mattpocock/skills/*' -- (cat $home/state/gai/gai.log); echo $status) 'jq filter failure logs repository API path'
+
+new_home
 set -g GAI_TEST_FAIL_CHMOD 1
 run_gai $home
 set -e GAI_TEST_FAIL_CHMOD
@@ -420,6 +440,20 @@ check (string match -q '*source-success: jakehildreth*' -- (cat $home/state/gai/
 check (not string match -q '*source-failure: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'destination copy failure is not source failure'
 
 new_home
+run_gai $home
+fixture jakehildreth/jakehildreth/.github/copilot-instructions.md '---
+name: personal
+---
+personal v2
+'
+set -g GAI_TEST_FAIL_WRITE 1
+run_gai $home
+set -e GAI_TEST_FAIL_WRITE
+check (test $run_status -eq 1; echo $status) 'changed destination write failure returns failure'
+check (string match -q '*backup: *personal.md.bak.*' -- (cat $home/state/gai/gai.log); echo $status) 'failed changed write logs actual backup path'
+check (string match -q '*personal v1*' -- (cat $home/.agents/instructions/personal.md.bak.*); echo $status) 'failed changed write preserves backup bytes'
+
+new_home
 set -g GAI_TEST_FAIL_WRITE 1
 set -g GAI_TEST_WRITE_TARGET $home/AGENTS.md
 run_gai $home
@@ -457,8 +491,11 @@ check (string match -q '*diff unavailable*' -- (cat $home/state/gai/gai.log); ec
 check (string match -q '*diff unavailable*' -- (cat $home/stdout); echo $status) 'diff generation failure explains missing preview'
 
 new_home
-mkdir -p $home/.config/fish
+mkdir -p $home/.config/fish $sandbox/decoy-config/fish
 cp $root/profiles/configdotfish $home/.config/fish/config.fish
+printf 'function gai; return 99; end\n' > $sandbox/decoy-config/fish/config.fish
+set -g XDG_CONFIG_HOME $sandbox/decoy-config
+set -g XDG_DATA_HOME $sandbox/decoy-data
 run_gai $home
 fixture jakehildreth/jakehildreth/.github/copilot-instructions.md '---
 name: personal
@@ -486,6 +523,8 @@ check (test $status -eq 0; echo $status) 'native fish startup discovers gai with
 check (not string match -q '*\e*' -- (cat $home/native-redirect); echo $status) 'native redirected presentation is plain'
 check (string match -q '*-personal v2*' -- (cat $home/native-redirect); echo $status) 'native redirected output includes removed text'
 check (string match -q '*+personal v3*' -- (cat $home/native-redirect); echo $status) 'native redirected output includes added text'
+check (test ! -e $sandbox/decoy-data; echo $status) 'native fish data remains isolated from parent XDG paths'
+set -e XDG_CONFIG_HOME XDG_DATA_HOME
 
 new_home
 set -l barrier $home/barrier
