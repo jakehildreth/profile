@@ -1,5 +1,5 @@
 # configdotfish
-# Version 2026.10.262227
+# Version 2026.12.191217
 # https://github.com/jakehildreth/profile/profiles/configdotfish
 
 #region Self-Update
@@ -112,10 +112,87 @@ function __gai_instr
         rm -f $tmp
         return 1
     end
-    mkdir -p (dirname $argv[2]); and awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{f=0;next} !f' $tmp > $argv[2]
+    mkdir -p (dirname $argv[2]); or begin
+        rm -f $tmp
+        return 1
+    end
+    set -l first (head -n 1 $tmp)
+    if string match -qr '^---[[:space:]]*$' -- $first
+        set -l closing (tail -n +2 $tmp | LC_ALL=C grep -n -m 1 '^---[[:space:]]*$' | cut -d: -f1)
+        if test -n "$closing"
+            set -l start (math $closing + 2)
+            tail -n +$start $tmp > $argv[2]
+        else
+            : > $argv[2]
+        end
+    else
+        cat $tmp > $argv[2]
+    end
     set -l rc $status
     rm -f $tmp
     return $rc
+end
+
+function __gai_is_text
+    iconv -f UTF-8 -t UTF-8 $argv[1] >/dev/null 2>&1; or return 1
+    tr -d '\\000' < $argv[1] | cmp -s - $argv[1]
+end
+
+# Build one canonical payload for terminal presentation and the run log.
+function __gai_make_diff
+    set -l src $argv[1]
+    set -l dst $argv[2]
+    set -l kind $argv[3]
+    set -l old $dst
+    if test $kind = new
+        set old (mktemp); or return 1
+    end
+    set -g __GAI_DIFF_FILE (mktemp); or begin
+        test $kind = new; and rm -f $old
+        return 1
+    end
+    if test $kind = new; and test ! -s $src
+        printf 'new empty file\n' > $__GAI_DIFF_FILE
+    else if not __gai_is_text $src; or begin; test $kind = changed; and not __gai_is_text $old; end
+        printf 'binary content diff omitted\n' > $__GAI_DIFF_FILE
+    else
+        diff -u -L "a$dst" -L "b$dst" $old $src > $__GAI_DIFF_FILE
+        set -l diff_status $status
+        if test $diff_status -gt 1
+            rm -f $__GAI_DIFF_FILE
+            test $kind = new; and rm -f $old
+            return 1
+        end
+        if test (wc -c < $__GAI_DIFF_FILE) -gt 65536
+            printf 'large text diff omitted\n' > $__GAI_DIFF_FILE
+        end
+    end
+    test $kind = new; and rm -f $old
+    return 0
+end
+
+function __gai_show_diff
+    if not isatty stdout
+        cat $argv[1]
+        return 0
+    end
+    while read -l line
+        if string match -q '-*' -- $line
+            printf '\\033[31m%s\\033[0m\n' $line
+        else if string match -q '+*' -- $line
+            printf '\\033[32m%s\\033[0m\n' $line
+        else
+            printf '%s\n' $line
+        end
+    end < $argv[1]
+end
+
+function __gai_log_file
+    test "$__GAI_LOG_ENABLED" = 1; or return 0
+    if not cat $argv[1] >> $__GAI_LOG
+        __gai_log_warning "could not append $__GAI_LOG"
+        set -g __GAI_LOG_ENABLED 0
+    end
 end
 
 # Copy src to dst; back dst up first when its content would change.
@@ -125,14 +202,43 @@ function __gai_put
     if test -e $dst; and test (path resolve $src) = (path resolve $dst)
         return 0
     end
-    mkdir -p (dirname $dst); or return 1
+    if not mkdir -p (dirname $dst)
+        __gai_log "error: mkdir "(dirname $dst)
+        return 1
+    end
+    set -l kind new
     if test -e $dst
         cmp -s $src $dst; and return 0
-        cp $dst $dst.bak.$__GAI_TS; or return 1
+        set kind changed
     end
-    cp $src $dst; or return 1
+    set -l has_diff 0
+    if __gai_make_diff $src $dst $kind
+        set has_diff 1
+    end
+    set -l backup
+    if test $kind = changed
+        set backup $dst.bak.$__GAI_TS
+        if not cp $dst $backup
+            __gai_log "error: backup $dst"
+            test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
+            return 1
+        end
+    end
+    if test "$__GAI_VERBOSE" = 1
+        printf 'file: %s\nchange-kind: %s\n' $dst $kind
+        test $has_diff -eq 1; and __gai_show_diff $__GAI_DIFF_FILE
+    end
+    if not cp $src $dst
+        __gai_log "error: write $dst"
+        test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
+        return 1
+    end
     string match -q '*.sh' -- $dst; and chmod +x $dst
     set -g __GAI_CHANGED (math $__GAI_CHANGED + 1)
+    __gai_log "file: $dst" "change-kind: $kind"
+    test -n "$backup"; and __gai_log "backup: $backup"
+    test $has_diff -eq 1; and __gai_log_file $__GAI_DIFF_FILE
+    test $has_diff -eq 1; and rm -f $__GAI_DIFF_FILE
     return 0
 end
 
@@ -230,13 +336,56 @@ function __gai_src_ponytail
     __gai_fetch_listed DietrichGebert/ponytail '.tree[]|select(.type=="blob")|.path as $p|($p|capture("^skills/(?<r>[^/]+/SKILL\\\\.md)$")?)|"\($p)\t\(.r)"' $argv[1]/skills
 end
 
+# Select the per-user continuous log without creating its parent directory.
+function __gai_log_path
+    if test -n "$XDG_STATE_HOME"; and string match -q '/*' -- $XDG_STATE_HOME
+        set -g __GAI_LOG $XDG_STATE_HOME/gai/gai.log
+    else
+        set -g __GAI_LOG $HOME/.local/state/gai/gai.log
+    end
+end
+
+function __gai_log_warning
+    set -g __GAI_LOG_WARNINGS (math $__GAI_LOG_WARNINGS + 1)
+    printf '[!] gai logging: %s\n' $argv[1] >&2
+end
+
+function __gai_log
+    test "$__GAI_LOG_ENABLED" = 1; or return 0
+    if not printf '%s\n' $argv >> $__GAI_LOG
+        __gai_log_warning "could not append $__GAI_LOG"
+        set -g __GAI_LOG_ENABLED 0
+    end
+end
+
+function __gai_log_init
+    __gai_log_path
+    if not mkdir -p (dirname $__GAI_LOG)
+        __gai_log_warning "could not create "(dirname $__GAI_LOG)
+        return 1
+    end
+    if not touch $__GAI_LOG
+        __gai_log_warning "could not create $__GAI_LOG"
+        return 1
+    end
+    if not chmod 600 $__GAI_LOG
+        __gai_log_warning "could not restrict $__GAI_LOG"
+        return 1
+    end
+    set -g __GAI_LOG_ENABLED 1
+    __gai_log '=== gai run start ===' "timestamp: "(date -u +%Y-%m-%dT%H:%M:%SZ) 'shell: fish' "pid: $fish_pid"
+end
+
 # Fetch a source into a temp dir; write it to ~/.agents only if every fetch worked.
 function __gai_run
     set -l stage (mktemp -d); or return 1
     set -l rc 0
+    __gai_log "source-start: $argv[1]"
     if $argv[2] $stage; and __gai_copytree $stage $HOME/.agents
+        __gai_log "source-success: $argv[1]"
         printf '[+] %s\n' $argv[1]
     else
+        __gai_log "source-failure: $argv[1]"
         printf '[x] %s failed; skipped\n' $argv[1] >&2
         set rc 1
     end
@@ -310,6 +459,31 @@ function __gai_distribute
 end
 
 function gai
+    for arg in $argv
+        if string match -qr '^-[^-]' -- $arg
+            printf 'gai: unknown option: %s\n' $arg >&2
+            return 2
+        end
+    end
+    argparse verbose log-path -- $argv; or return 2
+    if test (count $argv) -gt 0
+        printf 'gai: unexpected argument: %s\n' $argv[1] >&2
+        return 2
+    end
+    if set -q _flag_verbose; and set -q _flag_log_path
+        printf 'gai: --verbose and --log-path cannot be used together\n' >&2
+        return 2
+    end
+    if set -q _flag_log_path
+        __gai_log_path
+        if not test -f $__GAI_LOG
+            printf 'gai: log does not exist: %s\n' $__GAI_LOG >&2
+            return 1
+        end
+        printf '%s\n' $__GAI_LOG
+        return 0
+    end
+
     set -l rc 0
     command -q curl; or begin
         printf '[x] gai needs curl\n' >&2
@@ -321,6 +495,14 @@ function gai
     end
     set -g __GAI_TS (date +%Y%m%d%H%M%S)
     set -g __GAI_CHANGED 0
+    set -g __GAI_VERBOSE 0
+    set -q _flag_verbose; and set __GAI_VERBOSE 1
+    set -g __GAI_LOG_WARNINGS 0
+    set -g __GAI_LOG_ENABLED 0
+    __gai_log_init
+    if set -q _flag_verbose
+        printf '[i] Run log: %s\n' $__GAI_LOG
+    end
     __gai_run 'jakehildreth: instructions, hooks, skills' __gai_src_own; or set rc 1
     __gai_run 'awesome-copilot: instructions, agents, skills' __gai_src_awesome; or set rc 1
     __gai_run 'mattpocock/skills' __gai_src_pocock; or set rc 1
@@ -330,5 +512,10 @@ function gai
         set rc 1
     end
     printf '[i] %s file(s) written; replaced files are kept as *.bak.%s\n' $__GAI_CHANGED $__GAI_TS
+    set -l final_status failure
+    if test $rc -eq 0
+        set final_status success
+    end
+    __gai_log "timestamp: "(date -u +%Y-%m-%dT%H:%M:%SZ) "status: $final_status" "files-written: $__GAI_CHANGED" "logging-warnings: $__GAI_LOG_WARNINGS" '=== gai run end ==='
     return $rc
 end

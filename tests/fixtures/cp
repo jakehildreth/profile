@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_WRITE:-}" = 1; then
+    for last; do :; done
+    if test "$last" = "$GAI_TEST_WRITE_TARGET"; then
+        exit 1
+    fi
+fi
+/bin/cp "$@"
+status=$?
+if test $status -eq 0 && test "${GAI_TEST_TRACE_CP:-}" = 1; then
+    for last; do :; done
+    printf '[test] write: %s\n' "$last"
+fi
+exit $status

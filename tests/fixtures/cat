@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_APPEND:-}" = 1 && test ! -e "$GAI_TEST_APPEND_MARKER" && test $# -eq 1; then
+    IFS= read -r first < "$1" || true
+    case "$first" in
+        '--- a/'*|'new empty file'|'binary content diff omitted'|'large text diff omitted')
+            touch "$GAI_TEST_APPEND_MARKER"
+            exit 1
+            ;;
+    esac
+fi
+/bin/cat "$@"

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+if test "${GAI_TEST_FAIL_CHMOD:-}" = 1; then
+    for last; do :; done
+    if test "$last" = "${GAI_TEST_CHMOD_TARGET:-}"; then
+        exit 1
+    fi
+fi
+/bin/chmod "$@"
