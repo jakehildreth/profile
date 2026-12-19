@@ -34,6 +34,16 @@ BeforeAll {
         $script:Downloads[$script:HookUri] = $Content
     }
 
+    function Get-HookDiff {
+        param([string]$OldContent, [string]$NewContent)
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/hooks/no-ai-attribution.json'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        [System.IO.File]::WriteAllText($destination, $OldContent, [System.Text.UTF8Encoding]::new($false))
+        Set-HookFixture -Content ([byte[]]([System.Text.UTF8Encoding]::new($false).GetBytes($NewContent)))
+        gai | Out-Null
+        Get-DiffPayload -Text (Read-GaiLog) -Destination $destination
+    }
+
     function Get-DiffPayload {
         param([string]$Text, [string]$Destination)
         $start = $Text.IndexOf("--- $Destination`n", [System.StringComparison]::Ordinal)
@@ -275,6 +285,26 @@ Describe 'gai run logging' {
         $diff | Should -Match '(?m)^-line10\r?\n\\ No newline at end of file\r?\n\+line10\r?$'
     }
 
+    It 'reconstructs an incomplete context line before an appended line' {
+        $diff = Get-HookDiff -OldContent 'b' -NewContent "b`nb`n"
+
+        $diff | Should -Match '(?m)^-b\r?\n\\ No newline at end of file\r?\n\+b\r?\n\+b\r?$'
+        $diff | Should -Not -Match '(?m)^ b\r?$'
+    }
+
+    It 'reconstructs an incomplete final context line with surrounding context' {
+        $diff = Get-HookDiff -OldContent "a`nb" -NewContent "a`nb`nc`n"
+
+        $diff | Should -Match '(?m)^ a\r?\n-b\r?\n\\ No newline at end of file\r?\n\+b\r?\n\+c\r?$'
+    }
+
+    It 'reconstructs repeated content when truncating to an incomplete line' {
+        $diff = Get-HookDiff -OldContent "b`nb`n" -NewContent 'b'
+
+        $diff | Should -Match '(?m)^-b\r?\n\+b\r?\n\\ No newline at end of file\r?\n-b\r?$'
+        $diff | Should -Not -Match '(?m)^ b\r?$'
+    }
+
     It 'colors only the two file headers as headers' {
         $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
         $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
@@ -291,6 +321,21 @@ Describe 'gai run logging' {
         @($script:ColoredHostLines | Where-Object { $_.Text -eq "+++ $destination" -and -not $_.Color }).Count | Should -Be 1
         @($script:ColoredHostLines | Where-Object { $_.Text -eq '---- old' -and $_.Color -eq 'Red' }).Count | Should -BeGreaterOrEqual 1
         @($script:ColoredHostLines | Where-Object { $_.Text -eq '++++ new' -and $_.Color -eq 'Green' }).Count | Should -BeGreaterOrEqual 1
+    }
+
+    It 'bounds memory for large mismatched inputs and emits the exact omission marker' {
+        $destination = Join-Path -Path $script:TestHome -ChildPath '.agents/instructions/personal.md'
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $destination -Parent)
+        $oldLines = 1..1200 | ForEach-Object { "old$_ $('x' * 40)" }
+        $newLines = 1..1200 | ForEach-Object { "new$_ $('y' * 40)" }
+        [System.IO.File]::WriteAllText($destination, ($oldLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+        Set-PersonalFixture -Content (($newLines -join "`n") + "`n")
+
+        $elapsed = Measure-Command { gai | Out-Null }
+
+        $diff = Get-DiffPayload -Text (Read-GaiLog) -Destination $destination
+        $diff | Should -Be "--- $destination`n+++ $destination`nchange=changed`nlarge text diff omitted`n"
+        $elapsed.TotalSeconds | Should -BeLessThan 30
     }
 
     It 'recognizes CRLF and marks a missing final newline' {

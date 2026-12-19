@@ -1,5 +1,5 @@
 # DollarSignPROFILE.ps1
-# Version 2026.12.191754
+# Version 2026.12.191811
 # https://github.com/jakehildreth/profile/profiles/DollarSignPROFILE.ps1
 
 #region Self-Update
@@ -427,77 +427,79 @@ function Install-AgentContent {
         if ($oldHasFinalNewline -and $oldLines.Count -gt 0) { $oldLines = @($oldLines[0..($oldLines.Count - 2)]) }
         if ($newHasFinalNewline -and $newLines.Count -gt 0) { $newLines = @($newLines[0..($newLines.Count - 2)]) }
 
-        # Myers' algorithm keeps memory and work proportional to the edit distance.
+        # Trim shared edges, use a bounded LCS for small edit regions, and fall back to linear edits.
         $oldCount = $oldLines.Count
         $newCount = $newLines.Count
-        $maximum = $oldCount + $newCount
-        $offset = $maximum + 1
-        [int[]]$vector = New-Object 'int[]' (2 * $maximum + 5)
-        $trace = [System.Collections.Generic.List[object]]::new()
-        :search for ($distance = 0; $distance -le $maximum; $distance++) {
-            for ($diagonal = -$distance; $diagonal -le $distance; $diagonal += 2) {
-                $x = if ($diagonal -eq -$distance -or ($diagonal -ne $distance -and $vector[$offset + $diagonal - 1] -lt $vector[$offset + $diagonal + 1])) {
-                    $vector[$offset + $diagonal + 1]
-                } else {
-                    $vector[$offset + $diagonal - 1] + 1
-                }
-                $y = $x - $diagonal
-                while ($x -lt $oldCount -and $y -lt $newCount -and $oldLines[$x] -ceq $newLines[$y]) {
-                    $x++
-                    $y++
-                }
-                $vector[$offset + $diagonal] = $x
-                if ($x -ge $oldCount -and $y -ge $newCount) {
-                    $trace.Add([int[]]$vector.Clone())
-                    break search
-                }
-            }
-            $trace.Add([int[]]$vector.Clone())
+        $prefixCount = 0
+        while ($prefixCount -lt $oldCount -and $prefixCount -lt $newCount -and $oldLines[$prefixCount] -ceq $newLines[$prefixCount]) {
+            $prefixCount++
         }
-
+        $suffixCount = 0
+        while ($suffixCount -lt ($oldCount - $prefixCount) -and $suffixCount -lt ($newCount - $prefixCount) -and $oldLines[$oldCount - 1 - $suffixCount] -ceq $newLines[$newCount - 1 - $suffixCount]) {
+            $suffixCount++
+        }
+        $oldMiddleCount = $oldCount - $prefixCount - $suffixCount
+        $newMiddleCount = $newCount - $prefixCount - $suffixCount
         $operations = [System.Collections.Generic.List[object]]::new()
-        $x = $oldCount
-        $y = $newCount
-        for ($distance = $trace.Count - 1; $distance -gt 0; $distance--) {
-            [int[]]$previous = $trace[$distance - 1]
-            $diagonal = $x - $y
-            $previousDiagonal = if ($diagonal -eq -$distance -or ($diagonal -ne $distance -and $previous[$offset + $diagonal - 1] -lt $previous[$offset + $diagonal + 1])) {
-                $diagonal + 1
-            } else {
-                $diagonal - 1
-            }
-            $previousX = $previous[$offset + $previousDiagonal]
-            $previousY = $previousX - $previousDiagonal
-            while ($x -gt $previousX -and $y -gt $previousY) {
-                $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $x - 1; NewIndex = $y - 1 })
-                $x--
-                $y--
-            }
-            if ($x -eq $previousX) {
-                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $previousY })
-                $y--
-            } else {
-                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $previousX; NewIndex = -1 })
-                $x--
-            }
+        for ($index = 0; $index -lt $prefixCount; $index++) {
+            $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $index; NewIndex = $index })
         }
-        while ($x -gt 0 -and $y -gt 0) {
-            $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $x - 1; NewIndex = $y - 1 })
-            $x--
-            $y--
-        }
-        $operations.Reverse()
 
-        if ($oldHasFinalNewline -ne $newHasFinalNewline -and $oldCount -gt 0 -and $newCount -gt 0) {
-            # A shared final line must become a removal and addition to carry an unambiguous marker.
-            for ($index = 0; $index -lt $operations.Count; $index++) {
-                $operation = $operations[$index]
-                if ($operation.Kind -eq ' ' -and $operation.OldIndex -eq $oldCount - 1 -and $operation.NewIndex -eq $newCount - 1) {
-                    $operations.RemoveAt($index)
-                    $operations.Insert($index, [pscustomobject]@{ Kind = '-'; OldIndex = $oldCount - 1; NewIndex = -1 })
-                    $operations.Insert($index + 1, [pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $newCount - 1 })
-                    break
+        if ($oldMiddleCount -gt 0 -and $newMiddleCount -gt 0 -and [int64]$oldMiddleCount * $newMiddleCount -le 65536) {
+            [int[,]] $lcs = New-Object 'int[,]' ($oldMiddleCount + 1), ($newMiddleCount + 1)
+            for ($oldIndex = $oldMiddleCount - 1; $oldIndex -ge 0; $oldIndex--) {
+                for ($newIndex = $newMiddleCount - 1; $newIndex -ge 0; $newIndex--) {
+                    if ($oldLines[$prefixCount + $oldIndex] -ceq $newLines[$prefixCount + $newIndex]) {
+                        $lcs[$oldIndex, $newIndex] = $lcs[($oldIndex + 1), ($newIndex + 1)] + 1
+                    } else {
+                        $lcs[$oldIndex, $newIndex] = [Math]::Max($lcs[($oldIndex + 1), $newIndex], $lcs[$oldIndex, ($newIndex + 1)])
+                    }
                 }
+            }
+            $oldIndex = 0
+            $newIndex = 0
+            while ($oldIndex -lt $oldMiddleCount -and $newIndex -lt $newMiddleCount) {
+                if ($oldLines[$prefixCount + $oldIndex] -ceq $newLines[$prefixCount + $newIndex]) {
+                    $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $prefixCount + $oldIndex; NewIndex = $prefixCount + $newIndex })
+                    $oldIndex++
+                    $newIndex++
+                } elseif ($lcs[($oldIndex + 1), $newIndex] -ge $lcs[$oldIndex, ($newIndex + 1)]) {
+                    $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
+                    $oldIndex++
+                } else {
+                    $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
+                    $newIndex++
+                }
+            }
+            while ($oldIndex -lt $oldMiddleCount) {
+                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
+                $oldIndex++
+            }
+            while ($newIndex -lt $newMiddleCount) {
+                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
+                $newIndex++
+            }
+        } else {
+            for ($oldIndex = 0; $oldIndex -lt $oldMiddleCount; $oldIndex++) {
+                $operations.Add([pscustomobject]@{ Kind = '-'; OldIndex = $prefixCount + $oldIndex; NewIndex = -1 })
+            }
+            for ($newIndex = 0; $newIndex -lt $newMiddleCount; $newIndex++) {
+                $operations.Add([pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $prefixCount + $newIndex })
+            }
+        }
+        for ($index = 0; $index -lt $suffixCount; $index++) {
+            $operations.Add([pscustomobject]@{ Kind = ' '; OldIndex = $prefixCount + $oldMiddleCount + $index; NewIndex = $prefixCount + $newMiddleCount + $index })
+        }
+
+        for ($index = 0; $index -lt $operations.Count; $index++) {
+            $operation = $operations[$index]
+            $oldIncomplete = -not $oldHasFinalNewline -and $operation.OldIndex -eq $oldCount - 1
+            $newIncomplete = -not $newHasFinalNewline -and $operation.NewIndex -eq $newCount - 1
+            if ($operation.Kind -eq ' ' -and $oldIncomplete -ne $newIncomplete) {
+                # Split every context line whose EOF state differs between the old and new versions.
+                $operations.RemoveAt($index)
+                $operations.Insert($index, [pscustomobject]@{ Kind = '-'; OldIndex = $operation.OldIndex; NewIndex = -1 })
+                $operations.Insert($index + 1, [pscustomobject]@{ Kind = '+'; OldIndex = -1; NewIndex = $operation.NewIndex })
             }
         }
         $changedIndexes = @(for ($index = 0; $index -lt $operations.Count; $index++) {
