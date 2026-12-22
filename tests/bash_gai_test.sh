@@ -120,7 +120,7 @@ output="$(gai 2>"$CASE/stderr")"
 status=$?
 log="$CASE/state/gai/gai.log"
 [[ $status -eq 0 ]] && pass 'concise update succeeds with fixture downloads' || fail "concise update succeeds with fixture downloads: $(cat "$CASE/stderr")"
-[[ -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/AGENTS.md" ]] && pass 'update installs and distributes content' || fail 'update installs and distributes content'
+[[ -f "$HOME/.agents/instructions/personal.md" && ! -e "$HOME/AGENTS.md" ]] && pass 'update installs content without concatenating AGENTS' || fail 'update installs content without concatenating AGENTS'
 [[ -f "$log" ]] && pass 'normal update creates continuous run log' || fail 'normal update creates continuous run log'
 [[ "$output" != *"$log"* ]] && pass 'concise update omits log path' || fail 'concise update omits log path'
 [[ "$output" != *'--- a/'* && "$output" != *'@@ -'* ]] && pass 'concise update contains no diffs' || fail 'concise update contains no diffs'
@@ -194,7 +194,7 @@ export FAIL_URL_PATTERN
 output="$(gai 2>"$CASE/stderr")"
 status=$?
 unset FAIL_URL_PATTERN
-[[ $status -ne 0 && -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/.agents/skills/ponytail/SKILL.md" && -f "$HOME/AGENTS.md" ]] && pass 'partial source failure continues other sources and distribution' || fail 'partial source failure continues other sources and distribution'
+[[ $status -ne 0 && -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/.agents/skills/ponytail/SKILL.md" && ! -e "$HOME/AGENTS.md" ]] && pass 'partial source failure continues other sources without concatenating AGENTS' || fail 'partial source failure continues other sources without concatenating AGENTS'
 grep -q 'source-failure name=awesome-copilot' "$CASE/state/gai/gai.log" && grep -q 'status=failure' "$CASE/state/gai/gai.log" && pass 'partial failure records source and final failure' || fail 'partial failure records source and final failure'
 grep -Eq 'error operation=download url=https://raw.githubusercontent.com/github/awesome-copilot/HEAD/[^ ]+ path=' "$CASE/state/gai/gai.log" && pass 'partial failure logs operation, URL, and path' || fail 'partial failure logs operation, URL, and path'
 [[ -z "$(find "$CASE/tmp" -mindepth 1 -print -quit)" ]] && pass 'failed source staging is discarded' || fail 'failed source staging is discarded'
@@ -215,8 +215,8 @@ export BARRIER_DIR
 wait "$pid_one"; one_status=$?
 wait "$pid_two"; two_status=$?
 unset BARRIER_DIR
-printf '<!-- BEGIN gai (managed block; edits here are overwritten) -->\npersonal fixture\n\npowershell fixture\n\npester fixture\n\ncsharp fixture\n\n\n<!-- END gai -->\n' > "$CASE/expected-agents"
-[[ $one_status -eq 0 && $two_status -eq 0 ]] && cmp -s "$CASE/expected-agents" "$HOME/AGENTS.md" && pass 'barrier-synchronized updates terminate with exact destination bytes' || fail 'barrier-synchronized updates terminate with exact destination bytes'
+printf 'personal fixture\n' > "$CASE/expected-personal"
+[[ $one_status -eq 0 && $two_status -eq 0 ]] && cmp -s "$CASE/expected-personal" "$HOME/.agents/instructions/personal.md" && [[ ! -e "$HOME/AGENTS.md" ]] && pass 'barrier-synchronized updates terminate with exact destination bytes and no AGENTS write' || fail 'barrier-synchronized updates terminate with exact destination bytes and no AGENTS write'
 
 # UTF-8 BOM text remains diffable; empty transitions use ordinary unified diffs.
 new_case
@@ -230,16 +230,17 @@ run_verbose_raw "$CASE/bom"
 run_verbose_raw "$CASE/empty"
 [[ $status -eq 0 && "$output" == *'@@ -1 +0,0 @@'* && "$output" != *'new empty file'* ]] && pass 'text-to-empty transition uses unified diff' || fail 'text-to-empty transition uses unified diff'
 
-# Managed Markdown previews use the complete destination file as context.
+# Existing AGENTS.md files are user-owned and remain untouched.
 new_case
 mkdir -p "$HOME"
 printf 'user-owned before\n<!-- BEGIN gai -->\nold managed\n<!-- END gai -->\nuser-owned after\n' > "$HOME/AGENTS.md"
+printf 'user-owned before\n<!-- BEGIN gai -->\nold managed\n<!-- END gai -->\nuser-owned after\n' > "$CASE/expected-agents"
 FIXTURE_PERSONAL='new managed'
 export FIXTURE_PERSONAL
 output="$(gai --verbose 2>"$CASE/stderr")"
 status=$?
 unset FIXTURE_PERSONAL
-[[ $status -eq 0 && "$output" == *' user-owned before'* && "$output" == *' user-owned after'* && "$output" == *'+new managed'* ]] && pass 'managed Markdown diff includes whole-file user context' || fail 'managed Markdown diff includes whole-file user context'
+[[ $status -eq 0 ]] && cmp -s "$CASE/expected-agents" "$HOME/AGENTS.md" && pass 'update preserves existing AGENTS without writing instructions' || fail 'update preserves existing AGENTS without writing instructions'
 
 # Valid UTF-8 with NUL bytes is binary, not native-diff input.
 new_case

@@ -160,8 +160,7 @@ function Install-AgentContent {
     .DESCRIPTION
         Fetches instructions, agents, skills, and Copilot CLI hooks from their upstream repositories
         into ~/.agents, then copies them into each agent harness directory that already exists
-        (~/.claude, ~/.omp/agent, ~/.copilot). Instructions are also written into a managed block in
-        ~/AGENTS.md and in each existing harness's own AGENTS.md or CLAUDE.md.
+        (~/.claude, ~/.omp/agent, ~/.copilot). Copilot instructions retain their file-type applyTo scopes.
 
         Each source is fetched into a temporary directory and applied only if every download
         succeeded, so one failing source never blocks the others. A file whose content would change
@@ -682,41 +681,6 @@ function Install-AgentContent {
             }
     }
 
-    # Replaces (or appends) the managed block in a shared markdown file.
-    function Write-ManagedBlock {
-        [CmdletBinding()]
-        param(
-            [Parameter(Mandatory)]
-            [string]$Path,
-
-            [Parameter(Mandatory)]
-            [string]$Body
-        )
-
-        $block = "<!-- BEGIN gai (managed block; edits here are overwritten) -->`n$Body`n<!-- END gai -->`n"
-        if (Test-Path -LiteralPath $Path) {
-            $existing = [System.IO.File]::ReadAllText($Path)
-            $blockStart = $existing.IndexOf('<!-- BEGIN gai')
-            if ($blockStart -ge 0) {
-                $blockEnd = $existing.IndexOf('<!-- END gai -->', $blockStart)
-                $lineEnd = if ($blockEnd -ge 0) { $existing.IndexOf("`n", $blockEnd) } else { -1 }
-                $tail = if ($lineEnd -ge 0) { $existing.Substring($lineEnd + 1) } else { '' }
-                $newContent = $existing.Substring(0, $blockStart) + $block + $tail
-            } else {
-                $newContent = $existing + "`n" + $block
-            }
-        } else {
-            $newContent = $block
-        }
-        $stagedPath = [System.IO.Path]::GetTempFileName()
-        try {
-            [System.IO.File]::WriteAllText($stagedPath, $newContent, $utf8NoBom)
-            Copy-FileIfChanged -Source $stagedPath -Destination $Path
-        } finally {
-            Remove-Item -LiteralPath $stagedPath -Force -WhatIf:$false -ErrorAction SilentlyContinue
-        }
-    }
-
     # shortcut: a truncated tree fails the source instead of being paged through; upgrade if a source repo outgrows one API response.
     function Save-RepositoryFile {
         [CmdletBinding()]
@@ -863,7 +827,6 @@ function Install-AgentContent {
         $ompPath = Join-Path -Path $HOME -ChildPath '.omp/agent'
         $copilotPath = Join-Path -Path $HOME -ChildPath '.copilot'
         $claudeExists = Test-Path -LiteralPath $claudePath -PathType Container
-        $ompExists = Test-Path -LiteralPath $ompPath -PathType Container
         $copilotExists = Test-Path -LiteralPath $copilotPath -PathType Container
 
         foreach ($harnessPath in $claudePath, $ompPath, $copilotPath) {
@@ -879,22 +842,6 @@ function Install-AgentContent {
         }
 
         $instructionNames = 'personal', 'powershell', 'pester', 'csharp'
-        $instructionParts = foreach ($instructionName in $instructionNames) {
-            $instructionPath = Join-Path -Path $instructionsPath -ChildPath "$instructionName.md"
-            if (Test-Path -LiteralPath $instructionPath) {
-                [System.IO.File]::ReadAllText($instructionPath) + "`n"
-            }
-        }
-        $instructionBody = $instructionParts -join ''
-        if ($instructionBody) {
-            Write-ManagedBlock -Path (Join-Path -Path $HOME -ChildPath 'AGENTS.md') -Body $instructionBody
-            if ($claudeExists) {
-                Write-ManagedBlock -Path (Join-Path -Path $claudePath -ChildPath 'CLAUDE.md') -Body $instructionBody
-            }
-            if ($ompExists) {
-                Write-ManagedBlock -Path (Join-Path -Path $ompPath -ChildPath 'AGENTS.md') -Body $instructionBody
-            }
-        }
 
         if ($copilotExists) {
             $applyTo = @{ personal = '**/*'; powershell = '**/*.ps1,**/*.psm1'; pester = '**/*.Tests.ps1'; csharp = '**/*.cs' }

@@ -228,24 +228,6 @@ __gai_copytree() {
     done < <(find -L "$srcdir" -type f ! -name '*.bak.*' ! -name '.DS_Store')
 }
 
-# Replace (or append) the managed block in a shared markdown file.
-__gai_block() {
-    local target="$1" body="$2" new rc
-    new="$(mktemp)" || return 1
-    { printf '<!-- BEGIN gai (managed block; edits here are overwritten) -->\n'; cat "$body"; printf '\n<!-- END gai -->\n'; } > "$new.blk"
-    if [[ -f "$target" ]] && grep -q '<!-- BEGIN gai' "$target"; then
-        awk -v blk="$new.blk" '/<!-- BEGIN gai/{while((getline l<blk)>0)print l; skip=1; next} /<!-- END gai -->/{skip=0; next} !skip' "$target" > "$new"
-    elif [[ -f "$target" ]]; then
-        { cat "$target"; printf '\n'; cat "$new.blk"; } > "$new"
-    else
-        cp "$new.blk" "$new"
-    fi
-    __gai_put "$new" "$target"
-    rc=$?
-    rm -f "$new" "$new.blk"
-    return $rc
-}
-
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 __gai_fetch_listed() {
     local repo="$1" filter="$2" dest="$3" tree list src rel truncated
@@ -309,22 +291,13 @@ __gai_run() {
 
 # Copy from ~/.agents into each harness directory that already exists.
 __gai_distribute() {
-    local h n apply body f
+    local h n apply f
     local inst="$HOME/.agents/instructions"
     for h in "$HOME/.claude" "$HOME/.omp/agent" "$HOME/.copilot"; do
         [[ -d "$h" ]] && { __gai_copytree "$HOME/.agents/skills" "$h/skills" || return 1; }
     done
     [[ -d "$HOME/.claude" ]] && { __gai_copytree "$HOME/.agents/agents" "$HOME/.claude/agents" || return 1; }
     [[ -d "$HOME/.copilot" ]] && { __gai_copytree "$HOME/.agents/hooks" "$HOME/.copilot/hooks" || return 1; }
-
-    body="$(mktemp)" || return 1
-    for n in personal powershell pester csharp; do
-        [[ -f "$inst/$n.md" ]] && { cat "$inst/$n.md"; printf '\n'; } >> "$body"
-    done
-    __gai_block "$HOME/AGENTS.md" "$body"
-    [[ -d "$HOME/.claude" && ! "$HOME/.claude/CLAUDE.md" -ef "$HOME/AGENTS.md" ]] && __gai_block "$HOME/.claude/CLAUDE.md" "$body"
-    [[ -d "$HOME/.omp/agent" ]] && __gai_block "$HOME/.omp/agent/AGENTS.md" "$body"
-    rm -f "$body"
 
     if [[ -d "$HOME/.copilot" ]]; then
         for n in personal powershell pester csharp; do
