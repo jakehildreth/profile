@@ -160,7 +160,7 @@ Describe 'gai run logging' {
         $end.Kind | Should -Be Utc
         $end | Should -BeGreaterOrEqual $start
         [regex]::Match($log, '(?m)^pid=(\d+)$').Groups[1].Value | Should -Be "$PID"
-        [regex]::Match($log, '(?m)^files-written=(\d+)$').Groups[1].Value | Should -Be '21'
+        [regex]::Match($log, '(?m)^files-written=(\d+)$').Groups[1].Value | Should -Be '20'
         [regex]::Match($log, '(?m)^logging-warnings=(\d+)$').Groups[1].Value | Should -Be '0'
         if (-not $script:IsWindowsPlatform) {
             $mode = (& stat -f '%Lp' $logPath 2>$null)
@@ -401,7 +401,7 @@ Describe 'gai run logging' {
         [regex]::Matches($secondLog, '(?m)^--- gai run start ---$').Count | Should -Be 2
     }
 
-    It 'uses a whole-file diff for managed Markdown and retains user context' {
+    It 'preserves existing AGENTS.md without writing instructions into it' {
         $managedPath = Join-Path -Path $script:TestHome -ChildPath 'AGENTS.md'
         $existing = "user-owned`n<!-- BEGIN gai (managed block; edits here are overwritten) -->`nold`n<!-- END gai -->`ntail`n"
         [System.IO.File]::WriteAllText($managedPath, $existing, [System.Text.UTF8Encoding]::new($false))
@@ -410,12 +410,8 @@ Describe 'gai run logging' {
 
         gai | Out-Null
 
-        $log = Read-GaiLog
-        $log | Should -Match '(?m)^ user-owned\r?$'
-        $log | Should -Match '(?m)^ tail\r?$'
-        $log | Should -Match '(?m)^-old\r?$'
-        $log | Should -Match '(?m)^\+new\r?$'
-        [System.IO.File]::ReadAllText($managedPath) | Should -Match 'user-owned'
+        [System.IO.File]::ReadAllText($managedPath) | Should -Be $existing
+        Read-GaiLog | Should -Not -Match [regex]::Escape("file destination=$managedPath")
     }
 
     It 'diffs UTF-8 content with a byte-order mark as text' {

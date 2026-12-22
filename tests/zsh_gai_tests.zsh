@@ -268,17 +268,15 @@ test_large_text_diff_is_omitted() {
     cmp -s "$fixture" "$HOME/.agents/hooks/no-ai-attribution.json" || fail 'large text source bytes are preserved'
 }
 
-test_managed_markdown_diff_includes_user_context() {
+test_update_preserves_existing_agents() {
     make_sandbox
     make_fixture_curl
-    gai > /dev/null 2> /dev/null
-    sed -i '' '1i\\
-user-owned context' "$HOME/AGENTS.md"
+    printf 'user-owned context\n' > "$HOME/AGENTS.md"
     printf 'personal v2\n' > "$HOME/fixtures/.github/copilot-instructions.md"
     gai --verbose > "$HOME/out" 2> "$HOME/err"
-    assert_equal 0 $? 'managed Markdown update succeeds'
-    assert_contains "$HOME/out" ' user-owned context' 'whole-file diff includes user-owned context'
-    assert_contains "$HOME/state/gai/gai.log" ' user-owned context' 'managed log diff includes user context'
+    assert_equal 0 $? 'update with existing AGENTS succeeds'
+    assert_equal 'user-owned context' "$(cat "$HOME/AGENTS.md")" 'update preserves existing AGENTS'
+    assert_not_contains "$HOME/out" 'user-owned context' 'AGENTS is not included in write diffs'
 }
 
 test_home_fallback_log_location() {
@@ -299,7 +297,7 @@ test_partial_source_failure_continues_and_logs() {
     assert_equal 1 "$rc" 'partial source failure returns failure'
     [[ -f "$HOME/.agents/instructions/personal.md" ]] || fail 'earlier source still installs'
     [[ -f "$HOME/.agents/skills/testing/SKILL.md" ]] || fail 'later source still installs'
-    [[ -f "$HOME/AGENTS.md" ]] || fail 'distribution continues after source failure'
+    assert_file_absent "$HOME/AGENTS.md" 'partial failure does not concatenate AGENTS'
     assert_file_absent "$HOME/.agents/instructions/powershell.md" 'failed source is not distributed'
     local log="$HOME/state/gai/gai.log"
     assert_contains "$log" '[source] failure name=awesome-copilot' 'source failure is logged'
@@ -496,7 +494,7 @@ run_test test_new_empty_and_empty_transitions
 run_test test_utf8_bom_crlf_and_missing_newline
 run_test test_binary_and_invalid_utf8_are_omitted
 run_test test_large_text_diff_is_omitted
-run_test test_managed_markdown_diff_includes_user_context
+run_test test_update_preserves_existing_agents
 run_test test_home_fallback_log_location
 run_test test_partial_source_failure_continues_and_logs
 run_test test_truncated_tree_logs_operation_and_url

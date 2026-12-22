@@ -279,33 +279,6 @@ function __gai_copytree
     return 0
 end
 
-# Replace (or append) the managed block in a shared markdown file.
-function __gai_block
-    set -l target $argv[1]
-    set -l body $argv[2]
-    set -l new (mktemp); or return 1
-    begin
-        printf '<!-- BEGIN gai (managed block; edits here are overwritten) -->\n'
-        cat $body
-        printf '\n<!-- END gai -->\n'
-    end > $new.blk
-    if test -f $target; and grep -q '<!-- BEGIN gai' $target
-        awk -v blk=$new.blk '/<!-- BEGIN gai/{while((getline l<blk)>0)print l; skip=1; next} /<!-- END gai -->/{skip=0; next} !skip' $target > $new
-    else if test -f $target
-        begin
-            cat $target
-            printf '\n'
-            cat $new.blk
-        end > $new
-    else
-        cp $new.blk $new
-    end
-    __gai_put $new $target
-    set -l rc $status
-    rm -f $new $new.blk
-    return $rc
-end
-
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 function __gai_fetch_listed
     set -l repo $argv[1]
@@ -461,39 +434,6 @@ function __gai_distribute
     if test -d $HOME/.copilot
         __gai_copytree $HOME/.agents/hooks $HOME/.copilot/hooks; or return 1
     end
-
-    set -l body (mktemp); or return 1
-    for n in personal powershell pester csharp
-        if test -f $inst/$n.md
-            begin
-                cat $inst/$n.md
-                printf '\n'
-            end >> $body
-        end
-    end
-    __gai_block $HOME/AGENTS.md $body; or begin
-        rm -f $body
-        return 1
-    end
-    if test -d $HOME/.claude
-        set -l same 0
-        if test -e $HOME/.claude/CLAUDE.md; and test (path resolve $HOME/.claude/CLAUDE.md) = (path resolve $HOME/AGENTS.md)
-            set same 1
-        end
-        if test $same -eq 0
-            __gai_block $HOME/.claude/CLAUDE.md $body; or begin
-                rm -f $body
-                return 1
-            end
-        end
-    end
-    if test -d $HOME/.omp/agent
-        __gai_block $HOME/.omp/agent/AGENTS.md $body; or begin
-            rm -f $body
-            return 1
-        end
-    end
-    rm -f $body
 
     if test -d $HOME/.copilot
         for n in personal powershell pester csharp
