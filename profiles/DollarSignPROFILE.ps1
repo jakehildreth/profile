@@ -160,7 +160,8 @@ function Install-AgentContent {
     .DESCRIPTION
         Fetches instructions, agents, skills, and Copilot CLI hooks from their upstream repositories
         into ~/.agents, then copies them into each agent harness directory that already exists
-        (~/.claude, ~/.omp/agent, ~/.copilot). Copilot instructions retain their file-type applyTo scopes.
+        (~/.claude, ~/.omp/agent, ~/.copilot). A canonical ~/AGENTS.md links to the modular instructions;
+        OMP and Copilot user instruction files link to that canonical file.
 
         Each source is fetched into a temporary directory and applied only if every download
         succeeded, so one failing source never blocks the others. A file whose content would change
@@ -681,6 +682,81 @@ function Install-AgentContent {
             }
     }
 
+    # Replaces (or appends) the managed block in the canonical AGENTS.md file.
+    function Write-ManagedBlock {
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory)]
+            [string]$Path,
+
+            [Parameter(Mandatory)]
+            [string]$Body
+        )
+
+        $block = "<!-- BEGIN gai (managed block; edits here are overwritten) -->`n$Body`n<!-- END gai -->`n"
+        if (Test-Path -LiteralPath $Path) {
+            $existing = [System.IO.File]::ReadAllText($Path)
+            $blockStart = $existing.IndexOf('<!-- BEGIN gai')
+            if ($blockStart -ge 0) {
+                $blockEnd = $existing.IndexOf('<!-- END gai -->', $blockStart)
+                $lineEnd = if ($blockEnd -ge 0) { $existing.IndexOf("`n", $blockEnd) } else { -1 }
+                $tail = if ($lineEnd -ge 0) { $existing.Substring($lineEnd + 1) } else { '' }
+                $newContent = $existing.Substring(0, $blockStart) + $block + $tail
+            } else {
+                $newContent = $existing + "`n" + $block
+            }
+        } else {
+            $newContent = $block
+        }
+        $stagedPath = [System.IO.Path]::GetTempFileName()
+        try {
+            [System.IO.File]::WriteAllText($stagedPath, $newContent, $utf8NoBom)
+            Copy-FileIfChanged -Source $stagedPath -Destination $Path
+        } finally {
+            Remove-Item -LiteralPath $stagedPath -Force -WhatIf:$false -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Links a harness instruction file to the canonical AGENTS.md file.
+    function Write-AgentLink {
+        [CmdletBinding(SupportsShouldProcess)]
+        param(
+            [Parameter(Mandatory)]
+            [string]$Target,
+
+            [Parameter(Mandatory)]
+            [string]$Path
+        )
+
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($item -and $item.LinkType -eq 'SymbolicLink' -and "$($item.Target)" -eq $Target) {
+            return
+        }
+        if (-not $PSCmdlet.ShouldProcess($Path, "Link to $Target")) {
+            return
+        }
+        $null = New-Item -ItemType Directory -Path (Split-Path -Path $Path -Parent) -Force -ErrorAction Stop
+        $backup = ''
+        if (Test-Path -LiteralPath $Path) {
+            $backup = "$Path.bak.$($runState.Timestamp)"
+            Copy-Item -LiteralPath $Path -Destination $backup -ErrorAction Stop
+        }
+        if ($item) {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+        try {
+            $null = New-Item -ItemType SymbolicLink -Path $Path -Target $Target -ErrorAction Stop
+        } catch [System.UnauthorizedAccessException] {
+            Copy-FileIfChanged -Source $Target -Destination $Path
+            return
+        }
+        $runState.FilesWritten++
+        Write-RunLog -Text "file destination=$Path change=link target=$Target backup=$backup`n"
+        if ($VerbosePreference -eq 'Continue') {
+            Write-Host "$Path -> $Target"
+        }
+    }
+
     # shortcut: a truncated tree fails the source instead of being paged through; upgrade if a source repo outgrows one API response.
     function Save-RepositoryFile {
         [CmdletBinding()]
@@ -839,6 +915,27 @@ function Install-AgentContent {
         }
         if ($copilotExists) {
             Copy-FileTree -SourceDirectory (Join-Path -Path $agentsPath -ChildPath 'hooks') -DestinationDirectory (Join-Path -Path $copilotPath -ChildPath 'hooks')
+        }
+
+        $agentsBody = @'
+# Global Agent Instructions
+
+Read `~/.agents/instructions/personal.md` for every task.
+
+Read the other canonical instructions only for relevant work:
+- PowerShell code: `~/.agents/instructions/powershell.md`
+- Pester tests: `~/.agents/instructions/pester.md`
+- C# code: `~/.agents/instructions/csharp.md`
+
+**Email:** jakehildreth@gmail.com (use GitHub noreply 93942157+jakehildreth@users.noreply.github.com for commits when email privacy protection is on)
+'@
+        $canonicalAgentsPath = Join-Path -Path $HOME -ChildPath 'AGENTS.md'
+        Write-ManagedBlock -Path $canonicalAgentsPath -Body $agentsBody
+        if (Test-Path -LiteralPath $ompPath -PathType Container) {
+            Write-AgentLink -Target $canonicalAgentsPath -Path (Join-Path -Path $ompPath -ChildPath 'AGENTS.md')
+        }
+        if ($copilotExists) {
+            Write-AgentLink -Target $canonicalAgentsPath -Path (Join-Path -Path $copilotPath -ChildPath 'copilot-instructions.md')
         }
 
         $instructionNames = 'personal', 'powershell', 'pester', 'csharp'

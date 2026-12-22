@@ -119,7 +119,7 @@ function destination_matches
     printf '%s\n' $expected_files | sort >$target/expected-files
     find $target/.agents -type f | string replace "$target/.agents/" '' | sort >$target/actual-files
     cmp -s $target/expected-files $target/actual-files; or return 1
-    test ! -e $target/AGENTS.md
+    string match -q '*Read `~/.agents/instructions/personal.md` for every task.*' -- (cat $target/AGENTS.md); and not string match -q '*personal v1*' -- (cat $target/AGENTS.md)
 end
 
 function check_no_side_effects
@@ -165,7 +165,7 @@ check (test -f $home/.agents/instructions/personal.md; echo $status) 'concise up
 check (test -f $home/state/gai/gai.log; echo $status) 'concise update creates continuous log'
 check (not string match -q '*gai.log*' (cat $home/stdout); echo $status) 'concise update omits log path'
 check (not string match -q '*@@*' (cat $home/stdout); echo $status) 'concise update omits diffs'
-check_run_metadata $home/state/gai/gai.log success 20
+check_run_metadata $home/state/gai/gai.log success 21
 if test -f $home/state/gai/gai.log
     check (test (file_mode $home/state/gai/gai.log) = 600; echo $status) 'log is user only'
 end
@@ -188,6 +188,7 @@ check (test -n "$diff_line" -a -n "$write_line" -a $diff_line -lt $write_line; e
 
 set -l path_snapshot (mktemp -d)
 cp -R $home/.agents $path_snapshot/agents
+cp $home/AGENTS.md $path_snapshot/AGENTS.md
 cp $home/state/gai/gai.log $path_snapshot/gai.log
 cp $home/curl.log $path_snapshot/curl.log
 cp $home/mktemp.log $path_snapshot/mktemp.log
@@ -196,7 +197,7 @@ check (test $run_status -eq 0; echo $status) 'existing log path succeeds'
 check (test (cat $home/stdout) = $home/state/gai/gai.log; echo $status) 'log path prints only path'
 check (test ! -s $home/stderr; echo $status) 'existing log path has empty stderr'
 check (diff -r $path_snapshot/agents $home/.agents >/dev/null; echo $status) 'log path preserves destination tree'
-check (test ! -e $home/AGENTS.md; echo $status) 'log path does not create AGENTS'
+check (cmp -s $path_snapshot/AGENTS.md $home/AGENTS.md; echo $status) 'log path preserves canonical AGENTS'
 check (cmp -s $path_snapshot/gai.log $home/state/gai/gai.log; echo $status) 'log path preserves run log'
 check (cmp -s $path_snapshot/curl.log $home/curl.log; echo $status) 'log path performs no downloads'
 check (cmp -s $path_snapshot/mktemp.log $home/mktemp.log; echo $status) 'log path creates no staging'
@@ -333,8 +334,16 @@ check (test (grep -cF '\ No newline at end of file' $home/stdout) -eq 1; echo $s
 new_home
 printf 'user before\n<!-- BEGIN gai (managed block; edits here are overwritten) -->\nold managed\n<!-- END gai -->\nuser after\n' > $home/AGENTS.md
 run_gai $home --verbose
-check (not string match -q '*-old managed*' -- (cat $home/stdout); echo $status) 'update does not diff AGENTS'
-check (printf 'user before\n<!-- BEGIN gai (managed block; edits here are overwritten) -->\nold managed\n<!-- END gai -->\nuser after\n' | cmp -s - $home/AGENTS.md; echo $status) 'update preserves existing AGENTS bytes'
+check (string match -q '*-old managed*' -- (cat $home/stdout); echo $status) 'canonical AGENTS diff removes old block'
+check (string match -q '*user before*' -- (cat $home/AGENTS.md); echo $status) 'canonical AGENTS preserves leading user content'
+check (string match -q '*user after*' -- (cat $home/AGENTS.md); echo $status) 'canonical AGENTS preserves trailing user content'
+check (not string match -q '*personal v1*' -- (cat $home/AGENTS.md); echo $status) 'canonical AGENTS does not concatenate instructions'
+
+new_home
+mkdir -p $home/.omp/agent $home/.copilot
+run_gai $home
+check (test (readlink $home/.omp/agent/AGENTS.md) = $home/AGENTS.md; echo $status) 'OMP links to canonical AGENTS'
+check (test (readlink $home/.copilot/copilot-instructions.md) = $home/AGENTS.md; echo $status) 'Copilot links to canonical AGENTS'
 
 new_home
 for i in (seq 1 20)
@@ -379,8 +388,8 @@ check (test ! -e $home/.agents/skills/engineering/testing/SKILL.md; echo $status
 check (string match -q '*source-failure: mattpocock/skills*' -- (cat $home/state/gai/gai.log); echo $status) 'partial failure logs failed source'
 check (string match -q '*source-success: jakehildreth*' -- (cat $home/state/gai/gai.log); echo $status) 'partial failure logs successful source'
 check (string match -q '*source-success: DietrichGebert/ponytail*' -- (cat $home/state/gai/gai.log); echo $status) 'later source succeeds after partial failure'
-check (test ! -e $home/AGENTS.md; echo $status) 'partial failure does not concatenate AGENTS'
-check (not string match -q "*file: $home/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'partial failure has no AGENTS write log'
+check (test -f $home/AGENTS.md; echo $status) 'partial failure still provisions canonical AGENTS'
+check (string match -q "*file: $home/AGENTS.md*" -- (cat $home/state/gai/gai.log); echo $status) 'partial failure logs canonical AGENTS write'
 check (string match -q '*status: failure*' -- (cat $home/state/gai/gai.log); echo $status) 'partial failure logs final failure'
 check (string match -q '*error: download https://api.github.com/repos/mattpocock/skills/*' -- (cat $home/state/gai/gai.log); echo $status) 'download failure logs actual URL'
 check (string match -q '*error: download * /*' -- (cat $home/state/gai/gai.log); echo $status) 'download failure logs staging path'
@@ -390,7 +399,7 @@ for stage in $source_stages
     test ! -e $stage; or set stages_removed 0
 end
 check (test (count $source_stages) -eq 4 -a $stages_removed -eq 1; echo $status) 'all real source staging directories are discarded'
-check_run_metadata $home/state/gai/gai.log failure 19
+check_run_metadata $home/state/gai/gai.log failure 20
 
 new_home
 set -g GAI_TEST_FAIL_MKDIR 1
@@ -468,7 +477,7 @@ check (test $run_status -eq 0; echo $status) 'append failure does not fail updat
 check (test -f $home/.agents/instructions/personal.md; echo $status) 'append failure preserves content write'
 check (test -f $home/.agents/hooks/no-ai-attribution.sh; echo $status) 'later hook write continues after append failure'
 check (test -f $home/.agents/skills/writing-voice/SKILL.md; echo $status) 'later skill write continues after append failure'
-check (test ! -e $home/AGENTS.md; echo $status) 'append failure does not create AGENTS'
+check (test -f $home/AGENTS.md; echo $status) 'append failure preserves canonical AGENTS write'
 check (string match -q '*could not append*' -- (cat $home/stderr); echo $status) 'append failure warns'
 
 new_home
