@@ -279,6 +279,64 @@ function __gai_copytree
     return 0
 end
 
+# Replace (or append) the managed block in the canonical AGENTS.md file.
+function __gai_block
+    set -l target $argv[1]
+    set -l body $argv[2]
+    set -l new (mktemp); or return 1
+    begin
+        printf '<!-- BEGIN gai (managed block; edits here are overwritten) -->\n'
+        cat $body
+        printf '\n<!-- END gai -->\n'
+    end > $new.blk
+    if test -f $target; and grep -q '<!-- BEGIN gai' $target
+        awk -v blk=$new.blk '/<!-- BEGIN gai/{while((getline l<blk)>0)print l; skip=1; next} /<!-- END gai -->/{skip=0; next} !skip' $target > $new
+    else if test -f $target
+        begin
+            cat $target
+            printf '\n'
+            cat $new.blk
+        end > $new
+    else
+        cp $new.blk $new
+    end
+    __gai_put $new $target
+    set -l rc $status
+    rm -f $new $new.blk
+    return $rc
+end
+
+# Link a harness instruction file to the canonical AGENTS.md file.
+function __gai_link
+    set -l target $argv[1]
+    set -l link $argv[2]
+    if test -L $link; and test (readlink $link) = $target
+        return 0
+    end
+    if not mkdir -p (dirname $link)
+        __gai_log "error: mkdir "(dirname $link)
+        return 1
+    end
+    set -l backup
+    if test -e $link
+        set backup $link.bak.$__GAI_TS
+        if not cp $link $backup
+            __gai_log "error: backup $link"
+            return 1
+        end
+    end
+    if not ln -sfn $target $link
+        __gai_log "error: link $link"
+        return 1
+    end
+    set -g __GAI_CHANGED (math $__GAI_CHANGED + 1)
+    __gai_log "file: $link" "change-kind: link" "target: $target"
+    if test "$__GAI_VERBOSE" = 1
+        printf '[+] %s -> %s\n' $link $target
+    end
+    return 0
+end
+
 # shortcut: assumes jq output is one "<repo path><TAB><dest path>" per line; a truncated tree fails the source.
 function __gai_fetch_listed
     set -l repo $argv[1]
@@ -433,6 +491,20 @@ function __gai_distribute
     end
     if test -d $HOME/.copilot
         __gai_copytree $HOME/.agents/hooks $HOME/.copilot/hooks; or return 1
+    end
+
+    set -l body (mktemp); or return 1
+    printf '%s\n' '# Global Agent Instructions' '' 'Read `~/.agents/instructions/personal.md` for every task.' '' 'Read the other canonical instructions only for relevant work:' '- PowerShell code: `~/.agents/instructions/powershell.md`' '- Pester tests: `~/.agents/instructions/pester.md`' '- C# code: `~/.agents/instructions/csharp.md`' '' '**Email:** jakehildreth@gmail.com (use GitHub noreply 93942157+jakehildreth@users.noreply.github.com for commits when email privacy protection is on)' > $body
+    __gai_block $HOME/AGENTS.md $body; or begin
+        rm -f $body
+        return 1
+    end
+    rm -f $body
+    if test -d $HOME/.omp/agent
+        __gai_link $HOME/AGENTS.md $HOME/.omp/agent/AGENTS.md; or return 1
+    end
+    if test -d $HOME/.copilot
+        __gai_link $HOME/AGENTS.md $HOME/.copilot/copilot-instructions.md; or return 1
     end
 
     if test -d $HOME/.copilot

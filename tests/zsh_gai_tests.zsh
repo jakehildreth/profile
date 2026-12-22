@@ -275,8 +275,18 @@ test_update_preserves_existing_agents() {
     printf 'personal v2\n' > "$HOME/fixtures/.github/copilot-instructions.md"
     gai --verbose > "$HOME/out" 2> "$HOME/err"
     assert_equal 0 $? 'update with existing AGENTS succeeds'
-    assert_equal 'user-owned context' "$(cat "$HOME/AGENTS.md")" 'update preserves existing AGENTS'
-    assert_not_contains "$HOME/out" 'user-owned context' 'AGENTS is not included in write diffs'
+    assert_contains "$HOME/AGENTS.md" 'user-owned context' 'update preserves user-owned AGENTS context'
+    assert_contains "$HOME/AGENTS.md" 'Read `~/.agents/instructions/personal.md`' 'update adds canonical instruction references'
+    assert_not_contains "$HOME/AGENTS.md" 'personal v2' 'canonical AGENTS does not concatenate instructions'
+}
+
+test_update_links_harnesses_to_canonical_agents() {
+    make_sandbox
+    make_fixture_curl
+    mkdir -p "$HOME/.omp/agent" "$HOME/.copilot"
+    gai > /dev/null 2> /dev/null
+    assert_equal "$HOME/AGENTS.md" "$(readlink "$HOME/.omp/agent/AGENTS.md")" 'OMP links to canonical AGENTS'
+    assert_equal "$HOME/AGENTS.md" "$(readlink "$HOME/.copilot/copilot-instructions.md")" 'Copilot links to canonical AGENTS'
 }
 
 test_home_fallback_log_location() {
@@ -297,7 +307,7 @@ test_partial_source_failure_continues_and_logs() {
     assert_equal 1 "$rc" 'partial source failure returns failure'
     [[ -f "$HOME/.agents/instructions/personal.md" ]] || fail 'earlier source still installs'
     [[ -f "$HOME/.agents/skills/testing/SKILL.md" ]] || fail 'later source still installs'
-    assert_file_absent "$HOME/AGENTS.md" 'partial failure does not concatenate AGENTS'
+    [[ -f "$HOME/AGENTS.md" ]] || fail 'partial failure still provisions canonical AGENTS'
     assert_file_absent "$HOME/.agents/instructions/powershell.md" 'failed source is not distributed'
     local log="$HOME/state/gai/gai.log"
     assert_contains "$log" '[source] failure name=awesome-copilot' 'source failure is logged'
@@ -495,6 +505,7 @@ run_test test_utf8_bom_crlf_and_missing_newline
 run_test test_binary_and_invalid_utf8_are_omitted
 run_test test_large_text_diff_is_omitted
 run_test test_update_preserves_existing_agents
+run_test test_update_links_harnesses_to_canonical_agents
 run_test test_home_fallback_log_location
 run_test test_partial_source_failure_continues_and_logs
 run_test test_truncated_tree_logs_operation_and_url

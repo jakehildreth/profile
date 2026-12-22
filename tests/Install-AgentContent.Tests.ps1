@@ -160,7 +160,7 @@ Describe 'gai run logging' {
         $end.Kind | Should -Be Utc
         $end | Should -BeGreaterOrEqual $start
         [regex]::Match($log, '(?m)^pid=(\d+)$').Groups[1].Value | Should -Be "$PID"
-        [regex]::Match($log, '(?m)^files-written=(\d+)$').Groups[1].Value | Should -Be '20'
+        [regex]::Match($log, '(?m)^files-written=(\d+)$').Groups[1].Value | Should -Be '21'
         [regex]::Match($log, '(?m)^logging-warnings=(\d+)$').Groups[1].Value | Should -Be '0'
         if (-not $script:IsWindowsPlatform) {
             $mode = (& stat -f '%Lp' $logPath 2>$null)
@@ -401,7 +401,7 @@ Describe 'gai run logging' {
         [regex]::Matches($secondLog, '(?m)^--- gai run start ---$').Count | Should -Be 2
     }
 
-    It 'preserves existing AGENTS.md without writing instructions into it' {
+    It 'updates canonical AGENTS.md without concatenating instructions and retains user context' {
         $managedPath = Join-Path -Path $script:TestHome -ChildPath 'AGENTS.md'
         $existing = "user-owned`n<!-- BEGIN gai (managed block; edits here are overwritten) -->`nold`n<!-- END gai -->`ntail`n"
         [System.IO.File]::WriteAllText($managedPath, $existing, [System.Text.UTF8Encoding]::new($false))
@@ -410,8 +410,26 @@ Describe 'gai run logging' {
 
         gai | Out-Null
 
-        [System.IO.File]::ReadAllText($managedPath) | Should -Be $existing
-        Read-GaiLog | Should -Not -Match [regex]::Escape("file destination=$managedPath")
+        $content = [System.IO.File]::ReadAllText($managedPath)
+        $content | Should -Match 'user-owned'
+        $content | Should -Match 'tail'
+        $content | Should -Match 'Read `~/.agents/instructions/personal.md`'
+        $content | Should -Not -Match '(?m)^new$'
+    }
+
+    It 'links OMP and Copilot user instructions to canonical AGENTS.md' {
+        $null = New-Item -ItemType Directory -Path (Join-Path -Path $script:TestHome -ChildPath '.omp/agent'), (Join-Path -Path $script:TestHome -ChildPath '.copilot')
+
+        gai | Out-Null
+
+        $canonicalPath = Join-Path -Path $script:TestHome -ChildPath 'AGENTS.md'
+        foreach ($path in (Join-Path -Path $script:TestHome -ChildPath '.omp/agent/AGENTS.md'), (Join-Path -Path $script:TestHome -ChildPath '.copilot/copilot-instructions.md')) {
+            if ($script:IsWindowsPlatform -and (Get-Item -LiteralPath $path).LinkType -ne 'SymbolicLink') {
+                [System.IO.File]::ReadAllText($path) | Should -Be ([System.IO.File]::ReadAllText($canonicalPath))
+            } else {
+                (Get-Item -LiteralPath $path).Target | Should -Be $canonicalPath
+            }
+        }
     }
 
     It 'diffs UTF-8 content with a byte-order mark as text' {

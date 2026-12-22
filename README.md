@@ -57,7 +57,7 @@ fish>
 
 - `New-Credential` / `new_credential` — interactive credential prompt, cross-platform
 - `Get-IPAddress` / `get_ip_address` — lists non-loopback IPv4 addresses
-- `Install-AgentContent` / `gai` — installs global user-level agent content: fetches instructions, agents, skills, and Copilot CLI hooks from upstream into `~/.agents/` and copies them into each agent harness directory that already exists (`~/.claude`, `~/.omp/agent`, `~/.copilot`). Copilot instructions retain their file-type `applyTo` scopes; `gai` does not write `AGENTS.md` or `CLAUDE.md`. Each source is applied independently; changed files are backed up as `*.bak.<timestamp>`. Needs `curl` and `jq` in bash/zsh/fish.
+- `Install-AgentContent` / `gai` — installs global user-level agent content: fetches instructions, agents, skills, and Copilot CLI hooks from upstream into `~/.agents/` and copies them into each agent harness directory that already exists (`~/.claude`, `~/.omp/agent`, `~/.copilot`). It maintains a canonical `~/AGENTS.md` with conditional instruction references and links the OMP and Copilot user instruction files to it. Copilot instructions retain their file-type `applyTo` scopes. Each source is applied independently; changed files are backed up as `*.bak.<timestamp>`. Needs `curl` and `jq` in bash/zsh/fish.
 - `New-Function` — scaffolds a new PowerShell function file with comment-based help
 
 ### Detailed agent-content updates and run logs

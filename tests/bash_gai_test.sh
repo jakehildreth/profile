@@ -120,7 +120,7 @@ output="$(gai 2>"$CASE/stderr")"
 status=$?
 log="$CASE/state/gai/gai.log"
 [[ $status -eq 0 ]] && pass 'concise update succeeds with fixture downloads' || fail "concise update succeeds with fixture downloads: $(cat "$CASE/stderr")"
-[[ -f "$HOME/.agents/instructions/personal.md" && ! -e "$HOME/AGENTS.md" ]] && pass 'update installs content without concatenating AGENTS' || fail 'update installs content without concatenating AGENTS'
+[[ -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/AGENTS.md" ]] && grep -q 'Read `~/.agents/instructions/personal.md`' "$HOME/AGENTS.md" && ! grep -q 'personal fixture' "$HOME/AGENTS.md" && pass 'update provisions canonical AGENTS without concatenating instructions' || fail 'update provisions canonical AGENTS without concatenating instructions'
 [[ -f "$log" ]] && pass 'normal update creates continuous run log' || fail 'normal update creates continuous run log'
 [[ "$output" != *"$log"* ]] && pass 'concise update omits log path' || fail 'concise update omits log path'
 [[ "$output" != *'--- a/'* && "$output" != *'@@ -'* ]] && pass 'concise update contains no diffs' || fail 'concise update contains no diffs'
@@ -194,7 +194,7 @@ export FAIL_URL_PATTERN
 output="$(gai 2>"$CASE/stderr")"
 status=$?
 unset FAIL_URL_PATTERN
-[[ $status -ne 0 && -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/.agents/skills/ponytail/SKILL.md" && ! -e "$HOME/AGENTS.md" ]] && pass 'partial source failure continues other sources without concatenating AGENTS' || fail 'partial source failure continues other sources without concatenating AGENTS'
+[[ $status -ne 0 && -f "$HOME/.agents/instructions/personal.md" && -f "$HOME/.agents/skills/ponytail/SKILL.md" && -f "$HOME/AGENTS.md" ]] && pass 'partial source failure continues other sources and canonical AGENTS provisioning' || fail 'partial source failure continues other sources and canonical AGENTS provisioning'
 grep -q 'source-failure name=awesome-copilot' "$CASE/state/gai/gai.log" && grep -q 'status=failure' "$CASE/state/gai/gai.log" && pass 'partial failure records source and final failure' || fail 'partial failure records source and final failure'
 grep -Eq 'error operation=download url=https://raw.githubusercontent.com/github/awesome-copilot/HEAD/[^ ]+ path=' "$CASE/state/gai/gai.log" && pass 'partial failure logs operation, URL, and path' || fail 'partial failure logs operation, URL, and path'
 [[ -z "$(find "$CASE/tmp" -mindepth 1 -print -quit)" ]] && pass 'failed source staging is discarded' || fail 'failed source staging is discarded'
@@ -215,8 +215,27 @@ export BARRIER_DIR
 wait "$pid_one"; one_status=$?
 wait "$pid_two"; two_status=$?
 unset BARRIER_DIR
-printf 'personal fixture\n' > "$CASE/expected-personal"
-[[ $one_status -eq 0 && $two_status -eq 0 ]] && cmp -s "$CASE/expected-personal" "$HOME/.agents/instructions/personal.md" && [[ ! -e "$HOME/AGENTS.md" ]] && pass 'barrier-synchronized updates terminate with exact destination bytes and no AGENTS write' || fail 'barrier-synchronized updates terminate with exact destination bytes and no AGENTS write'
+cat > "$CASE/expected-agents" <<'EOF'
+<!-- BEGIN gai (managed block; edits here are overwritten) -->
+# Global Agent Instructions
+
+Read `~/.agents/instructions/personal.md` for every task.
+
+Read the other canonical instructions only for relevant work:
+- PowerShell code: `~/.agents/instructions/powershell.md`
+- Pester tests: `~/.agents/instructions/pester.md`
+- C# code: `~/.agents/instructions/csharp.md`
+
+**Email:** jakehildreth@gmail.com (use GitHub noreply 93942157+jakehildreth@users.noreply.github.com for commits when email privacy protection is on)
+
+<!-- END gai -->
+EOF
+[[ $one_status -eq 0 && $two_status -eq 0 ]] && cmp -s "$CASE/expected-agents" "$HOME/AGENTS.md" && pass 'barrier-synchronized updates terminate with exact canonical AGENTS bytes' || fail 'barrier-synchronized updates terminate with exact canonical AGENTS bytes'
+
+new_case
+mkdir -p "$HOME/.omp/agent" "$HOME/.copilot"
+gai > /dev/null 2>"$CASE/stderr"
+[[ "$(readlink "$HOME/.omp/agent/AGENTS.md")" == "$HOME/AGENTS.md" && "$(readlink "$HOME/.copilot/copilot-instructions.md")" == "$HOME/AGENTS.md" ]] && pass 'update links OMP and Copilot to canonical AGENTS' || fail 'update links OMP and Copilot to canonical AGENTS'
 
 # UTF-8 BOM text remains diffable; empty transitions use ordinary unified diffs.
 new_case
@@ -230,17 +249,16 @@ run_verbose_raw "$CASE/bom"
 run_verbose_raw "$CASE/empty"
 [[ $status -eq 0 && "$output" == *'@@ -1 +0,0 @@'* && "$output" != *'new empty file'* ]] && pass 'text-to-empty transition uses unified diff' || fail 'text-to-empty transition uses unified diff'
 
-# Existing AGENTS.md files are user-owned and remain untouched.
+# Canonical AGENTS updates preserve user content outside the managed block.
 new_case
 mkdir -p "$HOME"
 printf 'user-owned before\n<!-- BEGIN gai -->\nold managed\n<!-- END gai -->\nuser-owned after\n' > "$HOME/AGENTS.md"
-printf 'user-owned before\n<!-- BEGIN gai -->\nold managed\n<!-- END gai -->\nuser-owned after\n' > "$CASE/expected-agents"
 FIXTURE_PERSONAL='new managed'
 export FIXTURE_PERSONAL
 output="$(gai --verbose 2>"$CASE/stderr")"
 status=$?
 unset FIXTURE_PERSONAL
-[[ $status -eq 0 ]] && cmp -s "$CASE/expected-agents" "$HOME/AGENTS.md" && pass 'update preserves existing AGENTS without writing instructions' || fail 'update preserves existing AGENTS without writing instructions'
+[[ $status -eq 0 && "$output" == *' user-owned before'* && "$output" == *' user-owned after'* && "$output" == *'+Read `~/.agents/instructions/personal.md` for every task.'* ]] && grep -q 'user-owned before' "$HOME/AGENTS.md" && grep -q 'user-owned after' "$HOME/AGENTS.md" && ! grep -q 'new managed' "$HOME/AGENTS.md" && pass 'canonical AGENTS update preserves user context without concatenation' || fail 'canonical AGENTS update preserves user context without concatenation'
 
 # Valid UTF-8 with NUL bytes is binary, not native-diff input.
 new_case
